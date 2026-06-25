@@ -1,6 +1,6 @@
 'use client';
-import React, { useState, useMemo, useRef } from 'react';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area, Legend, LineChart, Line } from 'recharts';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area, Legend, LineChart, Line, ComposedChart } from 'recharts';
 import * as XLSX from 'xlsx';
 
 /* ============================================================
@@ -138,7 +138,14 @@ function computeManpower(data, siteUnitsMonth) {
 }
 
 function runModel(data) {
-  const { year, rates, models, tasks, units, sites, pits, allocations, profiles, burnRates } = data;
+  const { year, rates, models, tasks, sites, pits, profiles, burnRates } = data;
+  // unit disposals: sold units leave the fleet (stop all ongoing cost); the one-off loss/gain & proceeds are booked in the disposal year only
+  let units = data.units, allocations = data.allocations;
+  const _disp = (data.disposals || []).filter(x => x && x.unitId && x.sell !== false);
+  if (_disp.length) { const ds = new Set(_disp.map(x => x.unitId)); units = units.filter(u => !ds.has(u.id)); allocations = allocations.filter(a => !ds.has(a.unitId)); }
+  const _dispYear = data.disposalYear != null ? data.disposalYear : year;
+  let _dImp = 0, _dProc = 0, _dNbv = 0;
+  if (_disp.length && year === _dispYear) { const ys = new Date(year, 0, 1); for (const x of _disp) { const u = data.units.find(uu => uu.id === x.unitId); if (!u) continue; const cap = u.acquisitionCost || 0; const sv = cap * (rates.salvagePct || 0.05); const acq = new Date(u.acquisitionDate || ys); const ageMo = Math.max(0, (ys - acq) / (1000 * 60 * 60 * 24 * 30.44)); const life = u.lifetimeMonths || 1; const nbv = cap - (cap - sv) * Math.min(1, ageMo / life); const proc = Math.max(0, x.proceeds || 0); _dImp += (nbv - proc); _dProc += proc; _dNbv += nbv; } }
   const np = 1 + (rates.nonProdPct || 0); // non-production/auxiliary uplift, embedded into fuel, RM and owning (manpower excluded)
   const volScale = data.volScale ?? 1; // >1 lifts operating (Ready) hours to move more volume (multi-year growth scenario)
   const modelById = Object.fromEntries(models.map(m => [m.id, m]));
@@ -327,43 +334,59 @@ function runModel(data) {
   const uClass2 = {}; for (const u of units) { const pr = prodByModel[u.modelId] || 0; uClass2[u.id] = pr > 0 ? 'loader' : (isTruckM(modelByIdL[u.modelId]) ? 'truck' : 'support'); }
   let nTrucks = 0, nLoaders = 0;
   for (const u of units) { if (uClass2[u.id] === 'truck') nTrucks++; else if (uClass2[u.id] === 'loader') nLoaders++; }
-  // monthly OB distance (array) -> monthly truck cycle, productivity and deployment
-  const distArr = Array.isArray(HAUL.distanceKm) ? HAUL.distanceKm.slice(0, 12) : Array(12).fill(HAUL.distanceKm ?? 2.5);
-  while (distArr.length < 12) distArr.push(distArr[distArr.length - 1] ?? 2.5);
-  const payload = HAUL.truckPayloadBcm ?? 50;
-  const ecapM = Array(12).fill(0), trM = Array(12).fill(0), ldrReadyM = Array(12).fill(0);
-  for (const uid in byUnitMonth) { const cls = uClass2[uid]; for (let m = 0; m < 12; m++) { const c = byUnitMonth[uid][m]; ecapM[m] += c.bcm; if (cls === 'truck') trM[m] += c.ready; else if (cls === 'loader') ldrReadyM[m] += c.ready; } }
-  const E_cap = ecapM.reduce((a, b) => a + b, 0), TR = trM.reduce((a, b) => a + b, 0), loaderReady = ldrReadyM.reduce((a, b) => a + b, 0);
-  const loaderProd = loaderReady > 0 ? E_cap / loaderReady : 800;          // effective loading rate (BCM per loader-hr)
-  const loadMin = loaderProd > 0 ? payload * 60 / loaderProd : 0;          // time to fill one truck (distance-independent)
-  const cycleM = [], pTruckM = [], travLoadedM = [], travEmptyM = [], hcapM = [];
-  for (let m = 0; m < 12; m++) {
-    const tl = HAUL.speedLoadedKmh > 0 ? distArr[m] / HAUL.speedLoadedKmh * 60 : 0;
-    const te = HAUL.speedEmptyKmh > 0 ? distArr[m] / HAUL.speedEmptyKmh * 60 : 0;
-    const cyc = (HAUL.spotLoadMin ?? 0.6) + loadMin + tl + (HAUL.spotDumpMin ?? 0.5) + (HAUL.dumpMin ?? 0.7) + te + (HAUL.queueMin ?? 1);
-    const pt = cyc > 0 ? payload * 60 / cyc : 0;
-    travLoadedM.push(tl); travEmptyM.push(te); cycleM.push(cyc); pTruckM.push(pt); hcapM.push(trM[m] * pt);
+  // ---- per-pit truck cycle, capacity, OB target & deployment (haul params and OB target resolve pit > site > global) ----
+  const unitPit = {}, unitSite = {}; for (const a of allocations) if (unitPit[a.unitId] == null) { unitPit[a.unitId] = a.pitId; const pp = pitById[a.pitId]; unitSite[a.unitId] = pp ? pp.siteId : null; }
+  const defPit = (pits[0] && pits[0].id) || null;
+  const pitOf = uid => unitPit[uid] || defPit;
+  const haulFor = (pit, site) => { const s = (site && site.haul) || {}, p = (pit && pit.haul) || {}; const pick = k => (p[k] != null ? p[k] : (s[k] != null ? s[k] : HAUL[k])); const dRaw = p.distanceKm != null ? p.distanceKm : (s.distanceKm != null ? s.distanceKm : HAUL.distanceKm); const distArr = Array.isArray(dRaw) ? dRaw.slice(0, 12) : Array(12).fill(dRaw ?? 2.5); while (distArr.length < 12) distArr.push(distArr[distArr.length - 1] ?? 2.5); return { distArr, payload: pick('truckPayloadBcm') ?? 50, spotLoad: pick('spotLoadMin') ?? 0.6, spotDump: pick('spotDumpMin') ?? 0.5, dump: pick('dumpMin') ?? 0.7, queue: pick('queueMin') ?? 1, spdL: pick('speedLoadedKmh') ?? 0, spdE: pick('speedEmptyKmh') ?? 0 }; };
+  const nTrucksByPit = {}, nLoadersByPit = {}; for (const p of pits) { nTrucksByPit[p.id] = 0; nLoadersByPit[p.id] = 0; }
+  for (const u of units) { const pid = pitOf(u.id); if (nTrucksByPit[pid] == null) continue; if (uClass2[u.id] === 'truck') nTrucksByPit[pid]++; else if (uClass2[u.id] === 'loader') nLoadersByPit[pid]++; }
+  const pitAgg = {}; for (const p of pits) pitAgg[p.id] = { ecapM: Array(12).fill(0), trM: Array(12).fill(0), ldrReadyM: Array(12).fill(0) };
+  for (const uid in byUnitMonth) { const pid = pitOf(uid); if (!pitAgg[pid]) continue; const cls = uClass2[uid]; for (let m = 0; m < 12; m++) { const c = byUnitMonth[uid][m]; pitAgg[pid].ecapM[m] += c.bcm; if (cls === 'truck') pitAgg[pid].trM[m] += c.ready; else if (cls === 'loader') pitAgg[pid].ldrReadyM[m] += c.ready; } }
+  const pitH = {};
+  for (const p of pits) {
+    const site = siteById[p.siteId]; const H = haulFor(p, site); const ag = pitAgg[p.id];
+    const E_cap_p = ag.ecapM.reduce((a, b) => a + b, 0), loaderReady_p = ag.ldrReadyM.reduce((a, b) => a + b, 0), TR_p = ag.trM.reduce((a, b) => a + b, 0);
+    const loaderProd_p = loaderReady_p > 0 ? E_cap_p / loaderReady_p : 800;
+    const loadMin_p = loaderProd_p > 0 ? H.payload * 60 / loaderProd_p : 0;
+    const cycleM = [], pTruckM = [], travLoadedM = [], travEmptyM = [], hcapM = [];
+    for (let m = 0; m < 12; m++) { const tl = H.spdL > 0 ? H.distArr[m] / H.spdL * 60 : 0; const te = H.spdE > 0 ? H.distArr[m] / H.spdE * 60 : 0; const cyc = H.spotLoad + loadMin_p + tl + H.spotDump + H.dump + te + H.queue; const pt = cyc > 0 ? H.payload * 60 / cyc : 0; travLoadedM.push(tl); travEmptyM.push(te); cycleM.push(cyc); pTruckM.push(pt); hcapM.push(ag.trM[m] * pt); }
+    const H_cap_p = hcapM.reduce((a, b) => a + b, 0);
+    pitH[p.id] = { H, ag, E_cap_p, loaderReady_p, TR_p, loaderProd_p, loadMin_p, cycleM, pTruckM, travLoadedM, travEmptyM, hcapM, H_cap_p, siteId: p.siteId };
   }
-  const H_cap = hcapM.reduce((a, b) => a + b, 0);
-  let obTargetA = Infinity;
-  if (data.productionTarget != null && data.productionTarget > 0) obTargetA = data.productionTarget;
-  else if (data.quotaPct != null && data.quotaPct > 0 && data.quotaPct < 1) obTargetA = data.quotaPct * E_cap;
-  // per-month production = min(loader capacity, truck haulage capacity, OB target share); deploy factors per month
-  const excDeployM = Array(12).fill(1), truckDeployM = Array(12).fill(1), pM = Array(12).fill(0);
-  for (let m = 0; m < 12; m++) {
-    const obM = isFinite(obTargetA) ? obTargetA * (E_cap > 0 ? ecapM[m] / E_cap : 1 / 12) : Infinity;   // annual target split across months by capacity
-    const p = Math.min(ecapM[m] || Infinity, hcapM[m] > 0 ? hcapM[m] : Infinity, obM);
-    pM[m] = isFinite(p) ? p : ecapM[m];
-    excDeployM[m] = ecapM[m] > 0 ? Math.min(1, pM[m] / ecapM[m]) : 1;
-    truckDeployM[m] = hcapM[m] > 0 ? Math.min(1, pM[m] / hcapM[m]) : 1;
-  }
-  const P = pM.reduce((a, b) => a + b, 0);
-  // capacity-weighted annual figures for the headline stats
-  const wsum = (arr, w) => { let n = 0, d = 0; for (let m = 0; m < 12; m++) { n += arr[m] * w[m]; d += w[m]; } return d > 0 ? n / d : 0; };
-  const dist = wsum(distArr, ecapM) || distArr.reduce((a, b) => a + b, 0) / 12;
-  const cycleMin = wsum(cycleM, ecapM), pTruck = wsum(pTruckM, ecapM), travLoaded = wsum(travLoadedM, ecapM), travEmpty = wsum(travEmptyM, ecapM);
+  // OB target per pit (absolute BCM/yr): pit.obTarget > pit.quotaPct > site.obTarget(total, capacity-split) > site.quotaPct > global productionTarget(total, split) > global quotaPct
+  const needSite = {}, needGlobal = []; const obByPit = {};
+  for (const p of pits) { const site = siteById[p.siteId]; const ec = pitH[p.id].E_cap_p;
+    if (p.obTarget != null && p.obTarget > 0) obByPit[p.id] = p.obTarget;
+    else if (p.quotaPct != null && p.quotaPct > 0 && p.quotaPct < 1) obByPit[p.id] = p.quotaPct * ec;
+    else if (site && site.obTarget != null && site.obTarget > 0) (needSite[p.siteId] = needSite[p.siteId] || { total: site.obTarget, pids: [] }).pids.push(p.id);
+    else if (site && site.quotaPct != null && site.quotaPct > 0 && site.quotaPct < 1) obByPit[p.id] = site.quotaPct * ec;
+    else if (data.productionTarget != null && data.productionTarget > 0) needGlobal.push(p.id);
+    else if (data.quotaPct != null && data.quotaPct > 0 && data.quotaPct < 1) obByPit[p.id] = data.quotaPct * ec;
+    else obByPit[p.id] = Infinity; }
+  for (const sid in needSite) { const grp = needSite[sid]; const cap = grp.pids.reduce((s, pid) => s + pitH[pid].E_cap_p, 0); for (const pid of grp.pids) obByPit[pid] = cap > 0 ? grp.total * (pitH[pid].E_cap_p / cap) : grp.total / grp.pids.length; }
+  if (needGlobal.length) { const cap = needGlobal.reduce((s, pid) => s + pitH[pid].E_cap_p, 0); for (const pid of needGlobal) obByPit[pid] = cap > 0 ? data.productionTarget * (pitH[pid].E_cap_p / cap) : data.productionTarget / needGlobal.length; }
+  const unitDeployM = {};
+  for (const p of pits) { const ph = pitH[p.id]; const obT = obByPit[p.id]; const excDeployM = Array(12).fill(1), truckDeployM = Array(12).fill(1), pM = Array(12).fill(0);
+    for (let m = 0; m < 12; m++) { const obM = isFinite(obT) ? obT * (ph.E_cap_p > 0 ? ph.ag.ecapM[m] / ph.E_cap_p : 1 / 12) : Infinity; const pp = Math.min(ph.ag.ecapM[m] || Infinity, ph.hcapM[m] > 0 ? ph.hcapM[m] : Infinity, obM); pM[m] = isFinite(pp) ? pp : ph.ag.ecapM[m]; excDeployM[m] = ph.ag.ecapM[m] > 0 ? Math.min(1, pM[m] / ph.ag.ecapM[m]) : 1; truckDeployM[m] = ph.hcapM[m] > 0 ? Math.min(1, pM[m] / ph.hcapM[m]) : 1; }
+    ph.excDeployM = excDeployM; ph.truckDeployM = truckDeployM; ph.pM = pM; ph.P_p = pM.reduce((a, b) => a + b, 0); ph.obT = obT; }
+  for (const uid in byUnitMonth) { const ph = pitH[pitOf(uid)]; if (!ph) { unitDeployM[uid] = Array(12).fill(1); continue; } unitDeployM[uid] = uClass2[uid] === 'truck' ? ph.truckDeployM : ph.excDeployM; }
+  // fleet aggregates
+  const E_cap = pits.reduce((s, p) => s + pitH[p.id].E_cap_p, 0);
+  const H_cap = pits.reduce((s, p) => s + pitH[p.id].H_cap_p, 0);
+  const TR = pits.reduce((s, p) => s + pitH[p.id].TR_p, 0);
+  const P = pits.reduce((s, p) => s + pitH[p.id].P_p, 0);
+  const ecapM = Array(12).fill(0), trM = Array(12).fill(0); for (const p of pits) for (let m = 0; m < 12; m++) { ecapM[m] += pitH[p.id].ag.ecapM[m]; trM[m] += pitH[p.id].ag.trM[m]; }
+  const wsum = (fn) => { let n = 0, d = 0; for (const p of pits) { const ph = pitH[p.id]; for (let m = 0; m < 12; m++) { const w = ph.ag.ecapM[m]; n += fn(ph, m) * w; d += w; } } return d > 0 ? n / d : 0; };
+  const distFallback = Array.isArray(HAUL.distanceKm) ? HAUL.distanceKm.reduce((a, b) => a + b, 0) / 12 : (HAUL.distanceKm ?? 2.5);
+  const dist = wsum((ph, m) => ph.H.distArr[m]) || distFallback;
+  const cycleMin = wsum((ph, m) => ph.cycleM[m]), pTruck = wsum((ph, m) => ph.pTruckM[m]), travLoaded = wsum((ph, m) => ph.travLoadedM[m]), travEmpty = wsum((ph, m) => ph.travEmptyM[m]);
+  const loaderProd = wsum((ph) => ph.loaderProd_p) || 800, loadMin = wsum((ph) => ph.loadMin_p), payload = wsum((ph) => ph.H.payload) || (HAUL.truckPayloadBcm ?? 50);
+  const spdLoadedEff = wsum((ph) => ph.H.spdL), spdEmptyEff = wsum((ph) => ph.H.spdE);
+  const spotLoadEff = wsum((ph) => ph.H.spotLoad), spotDumpEff = wsum((ph) => ph.H.spotDump), dumpEff = wsum((ph) => ph.H.dump), queueEff = wsum((ph) => ph.H.queue);
   const excDeploy = E_cap > 0 ? P / E_cap : 1, truckDeploy = H_cap > 0 ? Math.min(1, P / H_cap) : 1;
-  const obTarget = obTargetA;
+  let obTargetSum = 0, anyCap = false; for (const p of pits) { const t = pitH[p.id].obT; if (isFinite(t)) { obTargetSum += t; anyCap = true; } }
+  const obTarget = anyCap ? obTargetSum : Infinity;
   // fixed overhead sized at full capacity (before deployment)
   let capFuel = 0, capPm = 0, capRepair = 0, capOwn = 0; for (const uid in byUnitMonth) for (const c of byUnitMonth[uid]) { capFuel += c.fuel; capPm += c.pm; capRepair += c.repair; capOwn += c.own; }
   let manpowerTotal = 0; for (const mm of manpower.monthly) manpowerTotal += mm;
@@ -371,9 +394,8 @@ function runModel(data) {
   // apply deployment per unit PER MONTH; freed Ready -> Standby; variable costs scale, fixed R&M share stays
   const rmFix = Math.min(Math.max(rates.rmFixedPct ?? 0, 0), 1);
   const scaleCell = (c, dep) => { if (dep >= 1 - 1e-9) return; const rmScale = rmFix + dep * (1 - rmFix); const freed = c.ready * (1 - dep); c.fuel *= dep; c.fuelL *= dep; c.fuelOwner *= dep; c.pm *= rmScale; c.repair *= rmScale; c.bcm *= dep; c.rev *= dep; c.smu *= dep; c.ready *= dep; c.idle *= dep; c.pmDt *= dep; c.standby += freed; c.sbSurplus += freed; };
-  for (const uid in byUnitMonth) { const isTk = uClass2[uid] === 'truck'; const cells = byUnitMonth[uid]; for (let m = 0; m < 12; m++) scaleCell(cells[m], isTk ? truckDeployM[m] : excDeployM[m]); }
+  for (const uid in byUnitMonth) { const cells = byUnitMonth[uid]; const dm = unitDeployM[uid] || Array(12).fill(1); for (let m = 0; m < 12; m++) scaleCell(cells[m], dm[m]); }
   // rebuild aggregates from scaled per-unit cells (class deployments differ, so no single scalar applies)
-  const unitPit = {}, unitSite = {}; for (const a of allocations) if (unitPit[a.unitId] == null) { unitPit[a.unitId] = a.pitId; const p = pitById[a.pitId]; unitSite[a.unitId] = p ? p.siteId : null; }
   for (const p of pits) availByPit[p.id] = mkAv();
   for (const k in availByClass) delete availByClass[k];
   for (const k in availByModel) delete availByModel[k];
@@ -396,9 +418,18 @@ function runModel(data) {
   const capacityBcm = E_cap, targetBcm = P, throttle = excDeploy;
   const totals = { fuel: 0, fuelLitres: 0, fuelOwner: 0, pm: 0, repair: 0, manpower: 0, owning: 0, dep: 0, rent: 0, smu: 0, pmDt: 0, bcm: 0, revenueProd: 0, impair: 0, salvage: 0, sbRain: 0, sbFog: 0, sbCal: 0, sbDelay: 0, sbSurplus: 0 };
   for (const uid in byUnitMonth) for (const r of byUnitMonth[uid]) { totals.fuel += r.fuel; totals.fuelLitres += r.fuelL || 0; totals.fuelOwner += r.fuelOwner; totals.pm += r.pm; totals.repair += r.repair; totals.smu += r.smu; totals.pmDt += r.pmDt; totals.owning += r.own; totals.dep += r.dep; totals.rent += r.rent; totals.bcm += r.bcm; totals.revenueProd += r.rev; totals.impair += r.impair || 0; totals.salvage += r.salvage || 0; totals.sbRain += r.sbRain || 0; totals.sbFog += r.sbFog || 0; totals.sbCal += r.sbCal || 0; totals.sbDelay += r.sbDelay || 0; totals.sbSurplus += r.sbSurplus || 0; }
+  // one-off disposal: loss/gain → impair (non-cash P&L, cancels in EBITDA), proceeds → salvage (cash inflow), booked in the disposal year only
+  const _dBooked = _disp.length && year === _dispYear;
+  if (_dBooked) { totals.impair += _dImp; totals.salvage += _dProc; }
+  totals.disposalProceeds = _dBooked ? _dProc : 0; totals.disposalImpair = _dBooked ? _dImp : 0; totals.disposalNBV = _dBooked ? _dNbv : 0; totals.disposalCount = _disp.length;
   totals.capacityBcm = capacityBcm; totals.targetBcm = targetBcm; totals.throttle = throttle; totals.otherFixed = otherFixed;
   const trucksNeeded = nTrucks * truckDeploy, avgTruckReady = nTrucks > 0 ? TR / nTrucks : 0;
-  totals.haul = { dist, payload, loaderProd, loadMin, travLoaded, travEmpty, cycleMin, pTruck, nTrucks, nLoaders, TR, avgTruckReady, H_cap, E_cap, P, excDeploy, truckDeploy, trucksNeeded, trucksExcess: Math.max(0, nTrucks - trucksNeeded), loadersNeeded: nLoaders * excDeploy, loadersExcess: Math.max(0, nLoaders * (1 - excDeploy)), trucksPerLoader: pTruck > 0 ? loaderProd / pTruck : 0, obTarget: isFinite(obTarget) ? obTarget : null, truckLimited: H_cap > 0 && H_cap < E_cap - 1 && H_cap < obTarget, capped: excDeploy < 0.999, spot: { spotLoad: HAUL.spotLoadMin ?? 0.6, spotDump: HAUL.spotDumpMin ?? 0.5, dump: HAUL.dumpMin ?? 0.7, queue: HAUL.queueMin ?? 1 }, monthly: Array.from({ length: 12 }, (_, m) => ({ dist: distArr[m], cycle: cycleM[m], pTruck: pTruckM[m], trucksNeeded: nTrucks * truckDeployM[m], trucksExcess: Math.max(0, nTrucks * (1 - truckDeployM[m])), loadersNeeded: nLoaders * excDeployM[m], loadersExcess: Math.max(0, nLoaders * (1 - excDeployM[m])), truckDeploy: truckDeployM[m], excDeploy: excDeployM[m], P: pM[m] })) };
+  // fleet trucks/loaders needed = sum of per-pit deployment (each pit caps independently)
+  const trucksNeededF = pits.reduce((s, p) => s + (nTrucksByPit[p.id] || 0) * (pitH[p.id].P_p > 0 && pitH[p.id].H_cap_p > 0 ? Math.min(1, pitH[p.id].P_p / pitH[p.id].H_cap_p) : 1), 0);
+  const loadersNeededF = pits.reduce((s, p) => s + (nLoadersByPit[p.id] || 0) * (pitH[p.id].E_cap_p > 0 ? Math.min(1, pitH[p.id].P_p / pitH[p.id].E_cap_p) : 1), 0);
+  const monthlyHaul = Array.from({ length: 12 }, (_, m) => { let tn = 0, tx = 0, ln = 0, lx = 0, pm = 0, ec = 0, hc = 0, dn = 0, dd = 0, cyn = 0, ptn = 0; for (const p of pits) { const ph = pitH[p.id]; const nt = nTrucksByPit[p.id] || 0, nl = nLoadersByPit[p.id] || 0; tn += nt * ph.truckDeployM[m]; tx += nt * (1 - ph.truckDeployM[m]); ln += nl * ph.excDeployM[m]; lx += nl * (1 - ph.excDeployM[m]); pm += ph.pM[m]; ec += ph.ag.ecapM[m]; hc += ph.hcapM[m]; const w = ph.ag.ecapM[m]; dn += ph.H.distArr[m] * w; dd += w; cyn += ph.cycleM[m] * w; ptn += ph.pTruckM[m] * w; } return { dist: dd > 0 ? dn / dd : dist, cycle: dd > 0 ? cyn / dd : cycleMin, pTruck: dd > 0 ? ptn / dd : pTruck, trucksNeeded: tn, trucksExcess: Math.max(0, tx), loadersNeeded: ln, loadersExcess: Math.max(0, lx), truckDeploy: hc > 0 ? Math.min(1, pm / hc) : 1, excDeploy: ec > 0 ? Math.min(1, pm / ec) : 1, P: pm }; });
+  const byPit = pits.map(p => { const ph = pitH[p.id]; const nt = nTrucksByPit[p.id] || 0, nl = nLoadersByPit[p.id] || 0; const tDep = ph.H_cap_p > 0 ? Math.min(1, ph.P_p / ph.H_cap_p) : 1, eDep = ph.E_cap_p > 0 ? Math.min(1, ph.P_p / ph.E_cap_p) : 1; const cyc = (() => { let n = 0, d = 0; for (let m = 0; m < 12; m++) { n += ph.cycleM[m] * ph.ag.ecapM[m]; d += ph.ag.ecapM[m]; } return d > 0 ? n / d : 0; })(); const ptk = (() => { let n = 0, d = 0; for (let m = 0; m < 12; m++) { n += ph.pTruckM[m] * ph.ag.ecapM[m]; d += ph.ag.ecapM[m]; } return d > 0 ? n / d : 0; })(); const dst = (() => { let n = 0, d = 0; for (let m = 0; m < 12; m++) { n += ph.H.distArr[m] * ph.ag.ecapM[m]; d += ph.ag.ecapM[m]; } return d > 0 ? n / d : ph.H.distArr.reduce((a, b) => a + b, 0) / 12; })(); return { id: p.id, name: p.name, siteId: p.siteId, E_cap: ph.E_cap_p, H_cap: ph.H_cap_p, P: ph.P_p, nTrucks: nt, nLoaders: nl, trucksNeeded: nt * tDep, trucksExcess: Math.max(0, nt * (1 - tDep)), loadersNeeded: nl * eDep, loadersExcess: Math.max(0, nl * (1 - eDep)), obTarget: isFinite(ph.obT) ? ph.obT : null, dist: dst, cycleMin: cyc, pTruck: ptk, payload: ph.H.payload, spdLoaded: ph.H.spdL, spdEmpty: ph.H.spdE, queue: ph.H.queue, capped: eDep < 0.999, truckLimited: ph.H_cap_p > 0 && ph.H_cap_p < ph.E_cap_p - 1 && ph.H_cap_p < (isFinite(ph.obT) ? ph.obT : Infinity) }; });
+  totals.haul = { dist, payload, loaderProd, loadMin, travLoaded, travEmpty, cycleMin, pTruck, nTrucks, nLoaders, TR, avgTruckReady, H_cap, E_cap, P, excDeploy, truckDeploy, trucksNeeded: trucksNeededF, trucksExcess: Math.max(0, nTrucks - trucksNeededF), loadersNeeded: loadersNeededF, loadersExcess: Math.max(0, nLoaders - loadersNeededF), trucksPerLoader: pTruck > 0 ? loaderProd / pTruck : 0, obTarget: isFinite(obTarget) ? obTarget : null, truckLimited: H_cap > 0 && H_cap < E_cap - 1 && H_cap < obTarget, capped: excDeploy < 0.999, spdLoadedEff, spdEmptyEff, spot: { spotLoad: spotLoadEff, spotDump: spotDumpEff, dump: dumpEff, queue: queueEff }, byPit, monthly: monthlyHaul };
   for (const m of manpower.monthly) totals.manpower += m;
   // Physical Availability (PA) and Use of Availability (UA). total=ready+idle+standby+down; available=total-down; operating=ready+idle
   //   PA = available/total ; UA = operating/available ; EU (effective util) = operating/total = PA*UA
@@ -449,6 +480,11 @@ function runModel(data) {
   totals.revenue = totals.revenueProd + totals.fuelClaim;
   totals.cost = totals.grand;                         // all-in O&O incl. all fuel
   totals.margin = totals.revenue - totals.cost;
+  // effective (revenue-weighted) AR / AP days — payment terms can be set per pit, per site, or globally (pit > site > global)
+  { const proj = data.proj || {}; const gAr = proj.arDays != null ? proj.arDays : 90, gAp = proj.apDays != null ? proj.apDays : 60;
+    let arNum = 0, apNum = 0, den = 0;
+    for (const p of pits) { const site = siteById[p.siteId]; const rr = p.revPerBcm != null ? p.revPerBcm : (site && site.revPerBcm != null ? site.revPerBcm : (rates.revPerBcm || 0)); let pr = 0; const cp = claimByPit[p.id]; if (cp) for (let m = 0; m < 12; m++) pr += (cp[m].bcm || 0) * rr; const arD = p.arDays != null ? p.arDays : (site && site.arDays != null ? site.arDays : gAr); const apD = p.apDays != null ? p.apDays : (site && site.apDays != null ? site.apDays : gAp); arNum += pr * arD; apNum += pr * apD; den += pr; }
+    totals.arDaysEff = den > 0 ? arNum / den : gAr; totals.apDaysEff = den > 0 ? apNum / den : gAp; }
   const fleetBySite = {}; for (const s of sites) fleetBySite[s.id] = siteUnitsMonth[s.id].map(set => set.size);
   return { byUnitMonth, bySiteMonth, manpower, totals, fleetBySite, owningBySiteMonth, availMonthly, availYr, availPit, availClass, availModel, missingBurn: [...missingBurn] };
 }
@@ -457,7 +493,9 @@ function runModel(data) {
 function runMulti(baseData) {
   const proj = baseData.proj || { years: 5, apDays: 60, arDays: 90 };
   const nYears = Math.max(1, Math.min(15, proj.years || 5));
-  const apDays = proj.apDays ?? 60, arDays = proj.arDays ?? 90, g = proj.volGrowth || 0;
+  const apDays = proj.apDays ?? 60, arDays = proj.arDays ?? 90; let g = proj.volGrowth || 0;
+  const gGlobal = proj.volGrowth || 0;   // effective growth is a capacity-weighted blend of per-pit/site overrides (pit > site > global), resolved after the year-0 run below
+  let arDaysEff0 = arDays, apDaysEff0 = apDays;   // revenue-weighted blended terms (year 1), for display & comparison
   const baseYear = baseData.year;
   const iso = d => d.toISOString().slice(0, 10);
   const mStart = (Y, m) => iso(new Date(Y, m, 1)), mEnd = (Y, m) => iso(new Date(Y, m + 1, 0));
@@ -538,7 +576,13 @@ function runMulti(baseData) {
     }
     const r = runModel(mkDD(Y, list2, overrides, obTarget));
     const T = r.totals;
-    if (yi === 0) { baseBcm = T.bcm; basePTruck = T.haul.pTruck; baseAvgTruckReady = T.haul.avgTruckReady; }
+    const yAr = T.arDaysEff != null ? T.arDaysEff : arDays, yAp = T.apDaysEff != null ? T.apDaysEff : apDays;
+    if (yi === 0) { arDaysEff0 = yAr; apDaysEff0 = yAp; }
+    if (yi === 0) { baseBcm = T.bcm; basePTruck = T.haul.pTruck; baseAvgTruckReady = T.haul.avgTruckReady;
+      // effective volume growth = capacity-weighted blend of per-pit growth (pit > site > global)
+      const bp = (T.haul && T.haul.byPit) || []; let gn = 0, gd = 0;
+      for (const pp of bp) { const pit = baseData.pits.find(x => x.id === pp.id); const site = pit && baseData.sites.find(s => s.id === pit.siteId); const gp = (pit && pit.volGrowth != null) ? pit.volGrowth : ((site && site.volGrowth != null) ? site.volGrowth : gGlobal); gn += pp.E_cap * gp; gd += pp.E_cap; }
+      g = gd > 0 ? gn / gd : gGlobal; }
     const growthCapex = growthCapexByMonth.reduce((s, v) => s + v, 0);
     const capexThis = capexByMonth.reduce((s, v) => s + v, 0);
     const replCapex = capexThis - growthCapex;
@@ -550,13 +594,15 @@ function runMulti(baseData) {
     });
     const totFO = months.reduce((s, x) => s + x.fo, 0) || 1, otherM = T.other / 12;
     const aux = T.auxMonthly || Array.from({ length: 12 }, () => ({ fuel: 0, own: 0, rm: 0 }));
+    // book the one-off unit disposal in month 0 of the disposal year: impair (non-cash P&L) and salvage proceeds (cash inflow); the totals already carry it, this puts it on the per-month cash-flow series
+    if ((T.disposalImpair || T.disposalProceeds) && months[0]) { months[0].impair += T.disposalImpair || 0; months[0].salvage += T.disposalProceeds || 0; }
     for (const x of months) {
       x.fuel += aux[x.m].fuel; x.repair += aux[x.m].rm; x.owning += aux[x.m].own;   // ancillary / support fleet (fuel, R&M, fixed rental)
       x.claim = T.fuelClaim * (x.fo / totFO); x.other = otherM;
       x.revenue = x.prodRev + x.claim; x.cost = x.fuel + x.pm + x.repair + x.owning + x.manpower + x.other + x.impair; x.profit = x.revenue - x.cost;
       x.cashOpex = x.cost - x.dep - x.impair;   // dep and impairment (loss on disposal) are both non-cash
       x.ebitda = x.revenue - x.cashOpex;
-      x.ar = x.revenue * 12 * arDays / 365; x.ap = x.cashOpex * 12 * apDays / 365; x.nwc = x.ar - x.ap;
+      x.ar = x.revenue * 12 * yAr / 365; x.ap = x.cashOpex * 12 * yAp / 365; x.nwc = x.ar - x.ap;
       x.dNWC = x.nwc - prevNWC; prevNWC = x.nwc;
       x.cfo = x.ebitda - x.dNWC;
       x.capex = capexByMonth[x.m];
@@ -571,7 +617,7 @@ function runMulti(baseData) {
     for (const fs of nextFleet) { const cells = r.byUnitMonth[fs.id] || []; fs.open += cells.reduce((s, c) => s + c.smu, 0); }
     fleet = nextFleet;
   }
-  return { years, replacements, additions, nYears, baseYear, apDays, arDays };
+  return { years, replacements, additions, nYears, baseYear, apDays: apDaysEff0, arDays: arDaysEff0, apDaysGlobal: apDays, arDaysGlobal: arDays, volGrowth: g, volGrowthGlobal: gGlobal };
 }
 const LCC_777E = [
 {id:"m2k0",modelId:"m2",name:"Valve Mechanism - Check & Adjust",group:"PM",type:"smu",intervalSmu:2000,downtimeHours:8,crewSize:2,partsCost:327,consumables:0,independent:true},
@@ -764,7 +810,7 @@ const MASTER_ROWS = [
 ];
 function buildSeed(customRows) {
   const ci = { asset: 0, eqModel: 1, cat: 2, planner: 3, type: 4, loc: 5, aStart: 6, aEnd: 7, disposal: 8, rentRate: 9, minRent: 10, capexDate: 11, capexVal: 12, remLife: 13, usage: 14, openSmu: 15 };
-  const locName = { 'KIM-JMB': 'KIM — Jambi', 'JKT': 'Jakarta Pool', 'DMP-LHT': 'DMP — Lahat', 'MHU-KKR': 'MHU — Kukar', 'BMB-TPN': 'BMB — Tapin', 'BPN': 'Balikpapan' };
+  const locName = { 'KIM-JMB': 'KIM \u2014 Jambi', 'JKT': 'Jakarta Pool', 'DMP-LHT': 'DMP \u2014 Lahat', 'MHU-KKR': 'MHU \u2014 Kukar', 'BMB-TPN': 'BMB \u2014 Tapin', 'BPN': 'Balikpapan' };
   const AUX = /genset|lighting|tower|pump|welding|compres|pontoon|dewater/i, LVRE = /light vehicle|sedan|pickup/i;
   const EXC = /excavator/i, DOZ = /dozer/i, GRD = /grader/i;
   const brandOf = code => { const c = code.toUpperCase(); if (/^(HD|PC|GD|WA|D375|D155|D85)/.test(c)) return 'Komatsu'; if (/^(EX|ZX)/.test(c)) return 'Hitachi'; if (/MILLER/.test(c)) return 'Miller'; if (/SELWOOD/.test(c)) return 'Selwood'; if (/^(7\d\d|3\d\d|9\d\d|D\d|14|16|24|140|6015|6020)/.test(c)) return 'CAT'; return ''; };
@@ -782,7 +828,7 @@ function buildSeed(customRows) {
   const sites = [], pits = [], pitOfLoc = {}; let si = 0;
   for (const r of ROWS) { const loc = r[ci.loc] || 'Unassigned'; if (!pitOfLoc[loc]) { si++; sites.push({ id: 's' + si, name: locName[loc] || loc, fuelPrice: 0.90, laborRate: 10, partsMarkup: 0.15, revPerBcm: 2.5, fuelByOwner: true, fuelIndex: 1.5 }); pits.push({ id: 'p' + si, siteId: 's' + si, name: loc, revPerBcm: 2.5, fuelByOwner: true, fuelIndex: 1.5 }); pitOfLoc[loc] = 'p' + si; } }
   const models = [], modelIdOf = {}; let mi = 0;
-  for (const r of ROWS) { const code = r[ci.eqModel] || 'UNKNOWN'; if (!modelIdOf[code]) { mi++; models.push({ id: 'm' + mi, code, brand: brandOf(code), model: code, classification: classOf(r[ci.cat]), category: r[ci.cat] || '—' }); modelIdOf[code] = 'm' + mi; } }
+  for (const r of ROWS) { const code = r[ci.eqModel] || 'UNKNOWN'; if (!modelIdOf[code]) { mi++; models.push({ id: 'm' + mi, code, brand: brandOf(code), model: code, classification: classOf(r[ci.cat]), category: r[ci.cat] || '\u2014' }); modelIdOf[code] = 'm' + mi; } }
   const burnOf = cat => { const c = (cat || '').toLowerCase(); const sz = +(c.match(/(\d+)\s*t/) || [])[1] || 0;
     // [prodBurn L/hr, supportBurn L/hr, productivity BCM/hr]. Benchmarks (Indonesian mine studies / Cat handbook):
     //   excavator fuel: Liebherr R9100 100t = 85.7 L/hr; R9300 250t = 149 L/hr.
@@ -961,6 +1007,49 @@ const mname = m => (m ? `${m.brand} ${m.model}` : '');
 function Num({ value, onChange, w = 90, step = 'any' }) {
   return <input className="cell" type="number" step={step} value={value ?? ''} style={{ width: w }} onChange={e => onChange(e.target.value === '' ? null : parseFloat(e.target.value))} />;
 }
+// In-artifact assistant: answers clarifying questions about the executive-summary comparison, grounded in the figures passed as context (powered by Claude via the Anthropic API).
+function InsightChat({ context }) {
+  const [msgs, setMsgs] = useState([]);
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const scrollRef = useRef(null);
+  useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [msgs, busy]);
+  const SUGGEST = ['Why did the margin move?', 'What\u2019s the biggest risk here?', 'Explain the cash-flow drivers simply', 'Should we sell the surplus units?'];
+  const send = async (q) => {
+    const question = (q != null ? q : input).trim(); if (!question || busy) return;
+    setInput(''); setErr('');
+    const next = [...msgs, { role: 'user', text: question }];
+    setMsgs(next); setBusy(true);
+    try {
+      const sys = 'You are a concise mining-fleet cost analyst embedded in a scenario-comparison tool. Answer the user\u2019s question ONLY from the comparison context below; all figures are USD. Be specific and quantitative — cite the actual numbers — and keep it short (2\u20135 sentences or a tight list). If something is not in the context, say so rather than inventing figures. This is analysis, not financial advice.\n\n=== COMPARISON CONTEXT ===\n' + context;
+      const res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 1000, system: sys, messages: next.map(m => ({ role: m.role, content: m.text })) }) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const text = (data.content || []).filter(i => i.type === 'text').map(i => i.text).join('\n').trim() || '(no response)';
+      setMsgs(m => [...m, { role: 'assistant', text }]);
+    } catch (e) { setErr('Could not reach the model (' + (e.message || e) + '). The chat runs only inside the Claude app.'); }
+    setBusy(false);
+  };
+  return <div style={{ marginTop: 12, borderTop: '1px solid #332c22', paddingTop: 10 }}>
+    <div className="subh" style={{ color: '#7fb0c0', marginTop: 0 }}>Ask about these insights</div>
+    <div ref={scrollRef} style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8 }}>
+      {msgs.length === 0 && <div className="note" style={{ margin: 0 }}>Ask anything about this comparison — why margin or cash flow moved, the biggest risk, what to do about surplus units. Answers are grounded in the figures above.</div>}
+      {msgs.map((m, i) => <div key={i} style={{ alignSelf: m.role === 'user' ? 'flex-end' : 'flex-start', maxWidth: '88%', background: m.role === 'user' ? '#2a2520' : '#15110d', border: '1px solid #332c22', borderRadius: 8, padding: '7px 10px', whiteSpace: 'pre-wrap', lineHeight: 1.45 }}>{m.text}</div>)}
+      {busy && <div style={{ alignSelf: 'flex-start', color: '#968b78', fontStyle: 'italic', padding: '4px 6px' }}>Thinking…</div>}
+    </div>
+    {msgs.length === 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>{SUGGEST.map((s, i) => <button key={i} className="sbtn" onClick={() => send(s)}>{s}</button>)}</div>}
+    {err && <div className="note" style={{ color: '#e0584a', marginTop: 0, marginBottom: 6 }}>{err}</div>}
+    <div style={{ display: 'flex', gap: 8, alignItems: 'stretch' }}>
+      <textarea rows={3} placeholder="Ask a question about this comparison…" value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} disabled={busy} style={{ flex: 1, minHeight: 64, resize: 'vertical', background: '#15110d', color: '#e8e2d4', border: '1px solid #4a4030', borderRadius: 6, padding: '8px 10px', fontFamily: 'inherit', fontSize: 13, lineHeight: 1.4 }} />
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <button className="sbtn" onClick={() => send()} disabled={busy || !input.trim()} style={{ flex: 1 }}>Send</button>
+        {msgs.length > 0 && <button className="sbtn" onClick={() => { setMsgs([]); setErr(''); }}>Clear</button>}
+      </div>
+    </div>
+    <div className="note" style={{ marginTop: 6 }}>Enter to send, Shift+Enter for a new line. Powered by Claude inside this artifact; it sees only this comparison’s figures. Analysis only — not financial advice.</div>
+  </div>;
+}
 function Txt({ value, onChange, w = 120 }) {
   return <input className="cell" type="text" value={value ?? ''} style={{ width: w }} onChange={e => onChange(e.target.value)} />;
 }
@@ -975,7 +1064,7 @@ function useSort(init) { const [s, set] = useState(init || { col: null, dir: 1 }
 const sortCmp = (a, b, dir) => { const na = a == null || a === '', nb = b == null || b === ''; if (na && nb) return 0; if (na) return 1; if (nb) return -1; if (typeof a === 'number' && typeof b === 'number') return (a - b) * dir; return String(a).localeCompare(String(b), undefined, { numeric: true }) * dir; };
 const sortRows = (rows, s, acc) => { if (!s.col || !acc[s.col]) return rows; const f = acc[s.col]; return [...rows].sort((a, b) => sortCmp(f(a), f(b), s.dir)); };
 const sortIdx = (items, s, acc) => { const idx = items.map((_, i) => i); if (!s.col || !acc[s.col]) return idx; const f = acc[s.col]; return idx.sort((a, b) => sortCmp(f(items[a], a), f(items[b], b), s.dir)); };
-function Th({ id, sort, onSort, cls, children }) { const on = sort.col === id; return <th className={(cls || '') + ' sort' + (on ? ' on' : '')} onClick={() => onSort(id)}>{children}<span className="sar">{on ? (sort.dir > 0 ? '▲' : '▼') : '⇅'}</span></th>; }
+function Th({ id, sort, onSort, cls, children }) { const on = sort.col === id; return <th className={(cls || '') + ' sort' + (on ? ' on' : '')} onClick={() => onSort(id)}>{children}<span className="sar">{on ? (sort.dir > 0 ? '\u25B2' : '\u25BC') : '\u21C5'}</span></th>; }
 function usePager(size = 50) { const [page, setPage] = useState(0); const [pageSize, setPageSize] = useState(size); return [page, setPage, pageSize, setPageSize]; }
 const pageSlice = (arr, page, size) => { const pages = Math.max(1, Math.ceil(arr.length / size)); const p = Math.min(page, pages - 1); return arr.slice(p * size, p * size + size); };
 function Pager({ total, page, size, setPage, setSize }) {
@@ -983,11 +1072,11 @@ function Pager({ total, page, size, setPage, setSize }) {
   return <div className="pager">
     <span className="pinfo">{total.toLocaleString()} rows</span>
     <div className="pgrp">
-      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(0)} title="First">{'«'}</button>
-      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(p - 1)} title="Previous">{'‹'}</button>
+      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(0)} title="First">\u00ab</button>
+      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(p - 1)} title="Previous">\u2039</button>
       <span className="ppage">{total ? p + 1 : 0} / {pages}</span>
-      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(p + 1)} title="Next">{'›'}</button>
-      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(pages - 1)} title="Last">{'»'}</button>
+      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(p + 1)} title="Next">\u203a</button>
+      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(pages - 1)} title="Last">\u00bb</button>
     </div>
     <Sel value={String(size)} onChange={v => { setSize(+v); setPage(0); }} options={[25, 50, 100, 200].map(n => ({ v: String(n), l: n + ' / page' }))} />
   </div>;
@@ -996,14 +1085,14 @@ function Pager({ total, page, size, setPage, setSize }) {
 // one-click sensitivity scenarios — each transforms a clone of the BASE CASE's data (not the currently selected scenario), so presets never stack on one another
 const PRESETS = [
   { id: 'diesel30', name: 'Diesel +30%', apply: d => { d.rates.fuelPrice = +(d.rates.fuelPrice * 1.3).toFixed(3); for (const s of d.sites) if (s.fuelPrice != null) s.fuelPrice = +(s.fuelPrice * 1.3).toFixed(3); } },
-  { id: 'wet', name: 'Wet (La Niña) year', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 1.35)); sh.rainHrs = sh.rainHrs.map(v => +(v * 1.15).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => Math.min(0.6, +(v * 1.3).toFixed(2))); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 0.93); } },
+  { id: 'wet', name: 'Wet (La Ni\u00f1a) year', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 1.35)); sh.rainHrs = sh.rainHrs.map(v => +(v * 1.15).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => Math.min(0.6, +(v * 1.3).toFixed(2))); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 0.93); } },
   { id: 'dry', name: 'Dry year (+productivity)', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 0.6)); sh.rainHrs = sh.rainHrs.map(v => +(v * 0.8).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => +(v * 0.6).toFixed(2)); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 1.08); } },
   { id: 'rent', name: 'Rent instead of own', apply: d => { for (const u of d.units) if (u.type === 'own') { const mo = u.lifetimeMonths > 0 ? (u.acquisitionCost || 0) / u.lifetimeMonths : 0; u.type = 'rental'; u.rentalBasis = 'monthly'; u.monthlyRentalCost = Math.round(mo * 1.6); u.rentalRatePerHour = null; u.minRentalHours = null; } } },
   { id: 'labor20', name: 'Labor +20%', apply: d => { d.rates.laborRate = +(d.rates.laborRate * 1.2).toFixed(2); for (const s of d.sites) if (s.laborRate != null) s.laborRate = +(s.laborRate * 1.2).toFixed(2); if (d.manpower && d.manpower.costs) for (const k in d.manpower.costs) d.manpower.costs[k] = Math.round(d.manpower.costs[k] * 1.2); } },
-  { id: 'rkab24', name: 'RKAB quota −24%', apply: d => { d.quotaPct = 0.76; } },
-  { id: 'rate20', name: 'Production volume −20%', apply: d => { d.quotaPct = 0.80; } },
-  { id: 'price20', name: 'Revenue rate −20% ($/BCM)', apply: d => { const f = 0.80; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); } },
-  { id: 'quota40', name: 'Quota −40%', apply: d => { d.quotaPct = 0.60; } },
+  { id: 'rkab24', name: 'RKAB quota \u221224%', apply: d => { d.quotaPct = 0.76; } },
+  { id: 'rate20', name: 'Production volume \u221220%', apply: d => { d.quotaPct = 0.80; } },
+  { id: 'price20', name: 'Revenue rate \u221220% ($/BCM)', apply: d => { const f = 0.80; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); } },
+  { id: 'quota40', name: 'Quota \u221240%', apply: d => { d.quotaPct = 0.60; } },
   { id: 'underperf', name: 'Low UA + queuing + AR stretch', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.delays = sh.delays || {}; sh.delays.addedStandby = { times: 1, min: 45, per: 'shift' }; } d.haul = d.haul || {}; d.haul.queueMin = (d.haul.queueMin ?? 1) + 2; d.proj = d.proj || {}; d.proj.arDays = (d.proj.arDays ?? 90) + 30; } },
 ];
 
@@ -1013,7 +1102,7 @@ const COMPARE_METRICS = [
   { id: 'grand', l: 'Total cost', fmt: usdM, get: t => t.cost },
   { id: 'margin', l: 'Gross profit', fmt: usdM, get: t => t.margin },
   { id: 'marginPct', l: 'Margin %', fmt: v => v.toFixed(1) + '%', get: t => t.revenue > 0 ? t.margin / t.revenue * 100 : 0 },
-  { id: 'delta', l: 'Δ profit vs base', special: true },
+  { id: 'delta', l: '\u0394 profit vs base', special: true },
   { id: 'perHr', l: '$/SMU hr', fmt: usd, get: t => t.smu > 0 ? t.cost / t.smu : 0 },
   { id: 'costBcm', l: 'Cost $/BCM', fmt: usd2, get: t => t.bcm > 0 ? t.cost / t.bcm : 0 },
   { id: 'revBcm', l: 'Rev $/BCM', fmt: usd2, get: t => t.bcm > 0 ? t.revenue / t.bcm : 0 },
@@ -1032,7 +1121,7 @@ const COMPARE_METRICS = [
 ];
 
 // ---- Excel template / upload helpers (uploaded files are read as inert data only — never executed) ----
-const sanStr = v => v == null ? '' : String(v).replace(/^[\s=+\-@\t\r\n]+/, '').replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, 120); // strip leading formula-injection chars + control chars, cap length
+const sanStr = v => v == null ? '' : String(v).replace(/^[\s=+\-@\t\r\n]+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 120); // strip leading formula-injection chars + control chars, cap length
 const sanNum = v => { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[^0-9.eE+\-]/g, '')); return isFinite(n) ? n : null; };
 const sanDate = v => { if (v instanceof Date) return v.toISOString().slice(0, 10); const s = sanStr(v); return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null; };
 const mapRow = (r, sch) => sch.map((c, i) => c[1] === 'n' ? sanNum(r[i]) : c[1] === 'd' ? sanDate(r[i]) : sanStr(r[i]));
@@ -1144,19 +1233,45 @@ function simApplyNet(d, net) {
 function simFmtDelta(r, b) { if (!b) return ''; const d = (r - b) / Math.abs(b) * 100; return (d >= 0 ? '▲ +' : '▼ ') + d.toFixed(1) + '% vs base'; }
 
 export default function App() {
-  const [scenarios, setScenarios] = useState(() => [{ id: 's1', name: 'Base case', data: buildSeed() }]);
-  const [activeId, setActiveId] = useState('s1');
+  // ---- persistence: scenarios survive reloads and code updates by living in browser storage ----
+  const LS_KEY = 'fleetCostModel.scenarios.v1';
+  const lsOK = useMemo(() => { try { const k = '__fcm_t'; window.localStorage.setItem(k, '1'); window.localStorage.removeItem(k); return true; } catch { return false; } }, []);
+  const loadSaved = () => {
+    try {
+      const raw = lsOK && window.localStorage.getItem(LS_KEY);
+      if (!raw) return null;
+      const p = JSON.parse(raw);
+      if (!p || !Array.isArray(p.scenarios) || !p.scenarios.length) return null;
+      const fresh = buildSeed();                                  // fill in any engine fields added since the scenario was saved (so recent fixes still apply), without discarding the user's edits
+      for (const s of p.scenarios) { if (s && s.data) { s.data.rates = { ...fresh.rates, ...s.data.rates }; s.data.proj = { ...fresh.proj, ...s.data.proj }; s.data.haul = { ...fresh.haul, ...s.data.haul }; } }
+      return p;
+    } catch { return null; }
+  };
+  const _saved = useMemo(loadSaved, []);
+  const [scenarios, setScenarios] = useState(() => (_saved ? _saved.scenarios : [{ id: 's1', name: 'Base case', data: buildSeed() }]));
+  const [activeId, setActiveId] = useState(() => (_saved && _saved.scenarios.some(s => s.id === _saved.activeId) ? _saved.activeId : (_saved ? _saved.scenarios[0].id : 's1')));
+  const [savedAt, setSavedAt] = useState(() => (_saved && _saved.savedAt) || null);
+  const [dirty, setDirty] = useState(false);
   const [compareBase, setCompareBase] = useState('s1');
   const [compareWith, setCompareWith] = useState(null);
   const [eqVarMetric, setEqVarMetric] = useState('cost');
   const [eqVarClass, setEqVarClass] = useState('all');
   const [showLedger, setShowLedger] = useState(false);
+  const [execLang, setExecLang] = useState('en');
   const [cmpDetail, setCmpDetail] = useState(false);
   const [compareCols, setCompareCols] = useState(['revenue', 'grand', 'margin', 'marginPct', 'delta', 'revBcm', 'costBcm']);
   const active = scenarios.find(s => s.id === activeId) || scenarios[0];
   const data = active.data;
   const setData = updater => setScenarios(prev => prev.map(s => s.id === active.id ? { ...s, data: typeof updater === 'function' ? updater(s.data) : updater } : s));
   const [tab, setTab] = useState('results');
+  const [delArmed, setDelArmed] = useState(false);     // two-click delete confirm (no modal dialogs in the artifact sandbox)
+  const [renaming, setRenaming] = useState(false);     // inline rename in place of a blocked prompt()
+  const [renameVal, setRenameVal] = useState('');
+  const [clearArmed, setClearArmed] = useState(false);   // two-click confirm (sandbox blocks window.confirm)
+  const [resetArmed, setResetArmed] = useState(false);
+  const [divestOpen, setDivestOpen] = useState(false);   // sell/divest unit planner
+  const [divestSell, setDivestSell] = useState({});       // unitId -> bool (overrides the default surplus suggestion)
+  const [divestResale, setDivestResale] = useState({});   // unitId -> editable resale estimate (overrides web-grounded default)
   const [detailUnit, setDetailUnit] = useState(null);
   const [multiView, setMultiView] = useState('all');
   const [siteFilter, setSiteFilter] = useState('all');
@@ -1165,6 +1280,7 @@ export default function App() {
   const [utilSite, setUtilSite] = useState('s1');
   const [utilPit, setUtilPit] = useState('p1');
   const [utilYear, setUtilYear] = useState('2026');
+  const [haulScope, setHaulScope] = useState('global');   // 'global' | 'site:ID' | 'pit:ID' — which level's haul/OB override is being edited
   const [taskModel, setTaskModel] = useState(() => (buildSeed().models[0] || {}).id || 'all');
   const [mdlClass, setMdlClass] = useState('all');
   const [eqClass, setEqClass] = useState('all');
@@ -1194,11 +1310,20 @@ export default function App() {
   const results = useMemo(() => runModel(data), [data]);
   const multi = useMemo(() => runMulti(data), [data]);
   const update = fn => setData(prev => { const d = structuredClone(prev); fn(d); return d; });
+  // mark unsaved whenever scenarios change (after the initial mount), so the Save button can flag pending changes
+  const _firstRun = useRef(true);
+  useEffect(() => { if (_firstRun.current) { _firstRun.current = false; return; } setDirty(true); }, [scenarios]);
+  const saveNow = () => { if (!lsOK) { alert('This environment blocks browser storage, so scenarios cannot be saved in-app here. Use “Export JSON” on the Data I/O tab to save a file you can re-import.'); return; } try { window.localStorage.setItem(LS_KEY, JSON.stringify({ scenarios, activeId, savedAt: Date.now() })); setSavedAt(Date.now()); setDirty(false); } catch { alert('Save failed (storage full or blocked). Use Export JSON instead.'); } };
+  const clearSaved = () => { try { window.localStorage.removeItem(LS_KEY); } catch {} setSavedAt(null); setDirty(true); setClearArmed(false); };
+  const onClearClick = () => { if (clearArmed) clearSaved(); else { setClearArmed(true); setTimeout(() => setClearArmed(false), 4000); } };
 
-  const newScenario = () => { const id = 'sc' + Date.now(); setScenarios(p => [...p, { id, name: 'Scenario ' + (p.length + 1), data: buildSeed() }]); setActiveId(id); setTab('results'); };
-  const dupScenario = () => { const id = 'sc' + Date.now(); const cur = scenarios.find(s => s.id === activeId); setScenarios(p => [...p, { id, name: cur.name + ' (copy)', data: structuredClone(cur.data) }]); setActiveId(id); };
-  const renameScenario = () => { const cur = scenarios.find(s => s.id === activeId); const name = prompt('Rename scenario', cur.name); if (name && name.trim()) setScenarios(p => p.map(s => s.id === activeId ? { ...s, name: name.trim() } : s)); };
-  const delScenario = () => { if (scenarios.length <= 1) return; if (!confirm('Delete scenario "' + active.name + '"?')) return; const remaining = scenarios.filter(s => s.id !== activeId); setScenarios(remaining); setActiveId(remaining[0].id); };
+  const newScenario = () => { const id = 'sc' + Date.now(); setScenarios(p => [...p, { id, name: 'Scenario ' + (p.length + 1), data: buildSeed() }]); setActiveId(id); setDelArmed(false); setTab('results'); };
+  const dupScenario = () => { const id = 'sc' + Date.now(); const cur = scenarios.find(s => s.id === activeId); setScenarios(p => [...p, { id, name: cur.name + ' (copy)', data: structuredClone(cur.data) }]); setActiveId(id); setDelArmed(false); };
+  const startRename = () => { const cur = scenarios.find(s => s.id === activeId); setRenameVal(cur ? cur.name : ''); setRenaming(true); setDelArmed(false); };
+  const commitRename = () => { const n = (renameVal || '').trim(); if (n) setScenarios(p => p.map(s => s.id === activeId ? { ...s, name: n } : s)); setRenaming(false); };
+  // in-app delete (no window.confirm — the artifact iframe blocks modal dialogs, which is why the old button did nothing): first click arms, second click within 4s deletes
+  const delScenario = () => { if (scenarios.length <= 1) return; const remaining = scenarios.filter(s => s.id !== activeId); setScenarios(remaining); setActiveId(remaining[0].id); setDelArmed(false); };
+  const onDeleteClick = () => { if (scenarios.length <= 1) return; if (delArmed) { delScenario(); } else { setDelArmed(true); setTimeout(() => setDelArmed(false), 4000); } };
   const applyPreset = id => { const pr = PRESETS.find(p => p.id === id); if (!pr) return; const base = scenarios.find(s => s.id === 's1') || scenarios[0]; const d = structuredClone(base.data); pr.apply(d); const existing = scenarios.find(s => s.presetId === id); if (existing) { setScenarios(p => p.map(s => s.presetId === id ? { ...s, data: d } : s)); setActiveId(existing.id); } else { const sid = 'sc' + Date.now(); setScenarios(p => [...p, { id: sid, name: pr.name, presetId: id, data: d }]); setActiveId(sid); } setTab('compare'); };
   const applyPresetStack = id => { const pr = PRESETS.find(p => p.id === id); if (!pr) return; const sid = 'sc' + Date.now(); const d = structuredClone(active.data); pr.apply(d); const name = active.id === 's1' ? pr.name : active.name + ' + ' + pr.name; setScenarios(p => [...p, { id: sid, name, data: d }]); setActiveId(sid); setTab('compare'); };   // layer this preset on top of the CURRENT scenario (combinations allowed)
 
@@ -1285,6 +1410,12 @@ export default function App() {
       }
       return { mo, fuel, pm, repair, manpower, owning };
     });
+    // monthly revenue (production + fuel reimbursement) for the cost-vs-revenue overlay line
+    const sm = results.bySiteMonth || {};
+    rows.forEach((r, m) => { let rev = 0; if (siteFilter === 'all' || siteFilter === '__project__') { for (const sid in sm) rev += (sm[sid][m] && sm[sid][m].rev) || 0; } else { rev = sm[siteFilter] && sm[siteFilter][m] ? (sm[siteFilter][m].rev || 0) : 0; } r.revProd = rev; });
+    const revProdSum = rows.reduce((s, r) => s + r.revProd, 0);
+    const claimTot = (siteFilter === 'all' || siteFilter === '__project__') ? (results.totals.fuelClaim || 0) : 0;   // spread reimbursement across months by production-revenue share so the line totals to revenue
+    for (const r of rows) r.revenue = r.revProd + (revProdSum > 0 ? claimTot * r.revProd / revProdSum : 0);
     // other = fixed overhead: at fleet level use the engine's fixed total; for a single-site slice scale on that slice's direct cost
     const directSum = rows.reduce((s, r) => s + r.fuel + r.pm + r.repair + r.manpower + r.owning, 0);
     const totalOther = siteFilter === 'all' ? results.totals.other : (data.rates.otherPct || 0) * directSum;
@@ -1452,7 +1583,7 @@ export default function App() {
   const pitScopeOpts = [{ v: '*', l: 'All pits' }, ...data.pits.map(p => ({ v: p.id, l: pitLabel(p) }))];
   const pitAllocOpts = data.pits.map(p => ({ v: p.id, l: pitLabel(p) }));
 
-  const tabs = [['results', 'Results'], ['compare', 'Compare'], ['sim', 'Simulation'], ['multi', 'Multi-year'], ['detail', 'Equipment detail'], ['equip', 'Equipment & PM'], ['burn', 'Production & Fuel'], ['own', 'Ownership'], ['util', 'Utilization'], ['sites', 'Sites & Allocation'], ['man', 'Manpower'], ['rates', 'Rates'], ['io', 'Data I/O']];
+  const tabs = [['results', 'Financial'], ['ops', 'Operational'], ['compare', 'Compare'], ['sim', 'Simulation'], ['multi', 'Multi-year'], ['detail', 'Equipment detail'], ['equip', 'Equipment & PM'], ['burn', 'Production & Fuel'], ['own', 'Ownership'], ['util', 'Utilization'], ['sites', 'Sites & Allocation'], ['man', 'Manpower'], ['rates', 'Rates'], ['io', 'Data I/O']];
 
   return (
     <div className="app">
@@ -1463,13 +1594,17 @@ export default function App() {
         <div className="subtitle">Mining equipment owning &amp; operating cost · {data.year} · USD · daily engine</div>
         <div className="scenbar">
           <span className="scenlbl">SCENARIO</span>
-          <Sel value={activeId} onChange={setActiveId} options={scenarios.map(s => ({ v: s.id, l: s.name }))} />
+          {renaming
+            ? <><input className="txt" autoFocus value={renameVal} onChange={e => setRenameVal(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setRenaming(false); }} style={{ width: 160 }} /><button className="sbtn" onClick={commitRename}>✓ Save</button><button className="sbtn" onClick={() => setRenaming(false)}>Cancel</button></>
+            : <><Sel value={activeId} onChange={v => { setActiveId(v); setDelArmed(false); }} options={scenarios.map(s => ({ v: s.id, l: s.name }))} />
           <button className="sbtn" onClick={newScenario}>+ New</button>
           <button className="sbtn" onClick={dupScenario}>Duplicate</button>
-          <button className="sbtn" onClick={renameScenario}>Rename</button>
-          <button className="sbtn" onClick={delScenario} disabled={scenarios.length <= 1}>Delete</button>
-          <Sel value="" onChange={applyPreset} options={[{ v: '', l: '+ Preset (vs base) ▾' }, ...PRESETS.map(p => ({ v: p.id, l: p.name }))]} />
-          <Sel value="" onChange={applyPresetStack} options={[{ v: '', l: '⊕ Stack on ' + (active.id === 's1' ? 'base' : '“' + active.name + '”') + ' ▾' }, ...PRESETS.map(p => ({ v: p.id, l: '+ ' + p.name }))]} />
+          <button className="sbtn" onClick={startRename}>Rename</button>
+          <button className="sbtn" onClick={onDeleteClick} disabled={scenarios.length <= 1} style={delArmed ? { borderColor: '#e0584a', color: '#e0584a' } : {}}>{delArmed ? 'Confirm delete?' : 'Delete'}</button></>}
+          <Sel value="" onChange={applyPreset} options={[{ v: '', l: '+ Preset (vs base) \u25be' }, ...PRESETS.map(p => ({ v: p.id, l: p.name }))]} />
+          <Sel value="" onChange={applyPresetStack} options={[{ v: '', l: '\u2295 Stack on ' + (active.id === 's1' ? 'base' : '\u201c' + active.name + '\u201d') + ' \u25be' }, ...PRESETS.map(p => ({ v: p.id, l: '+ ' + p.name }))]} />
+          <button className="sbtn" onClick={saveNow} title="Save all scenarios to this browser — they persist across reloads and code updates" style={dirty ? { borderColor: '#f5b21a', color: '#f5b21a' } : {}}>💾 Save{dirty ? ' •' : ''}</button>
+          <span className="scencount" title={savedAt ? 'Last saved ' + new Date(savedAt).toLocaleString() : 'Not yet saved this session'}>{!lsOK ? 'storage off' : dirty ? 'unsaved changes' : savedAt ? 'saved ' + new Date(savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'auto-loaded'}</span>
           <span className="scencount">{scenarios.length} saved</span>
         </div>
       </header>
@@ -1478,8 +1613,20 @@ export default function App() {
         {tabs.map(([k, l]) => <button key={k} className={'tab' + (tab === k ? ' on' : '')} onClick={() => setTab(k)}>{l}</button>)}
       </nav>
 
+      {(() => {
+        const inputTabs = new Set(['detail', 'equip', 'burn', 'own', 'util', 'sites', 'man', 'rates', 'io']);
+        const barBase = { display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', margin: '0 0 2px', fontSize: 12.5, flexWrap: 'wrap' };
+        if (tab === 'compare') return <div style={{ ...barBase, background: '#1d1a14', borderLeft: '3px solid #9080a8' }}><span style={{ color: '#8a8170' }}>Comparing two scenarios — choose <b>Baseline</b> and <b>Compare</b> in the panel below. These selectors do <b>not</b> change the editable scenario, which stays <b style={{ color: '#e8dcc0' }}>{active.name}</b>.</span></div>;
+        const editing = inputTabs.has(tab);
+        return <div style={{ ...barBase, background: '#1d1a14', borderLeft: '3px solid ' + (editing ? '#f5b21a' : '#5b8fb0') }}>
+          <span>{editing ? '✏️ Editing' : '👁 Showing'}: <b style={{ color: '#e8dcc0' }}>{active.name}</b></span>
+          {editing && <span style={{ color: '#8a8170' }}>— edits on this tab change <b>this scenario only</b>; switch the active scenario with the <b>SCENARIO</b> selector above.</span>}
+        </div>;
+      })()}
+
       <main className="body">
-        {tab === 'results' && (<>
+        {(tab === 'results' || tab === 'ops') && (<>
+          {tab === 'results' && (<>
           {results.missingBurn.length > 0 && <div className="warn">No fuel burn rate defined for: {results.missingBurn.map(id => codeById[id]).join(', ')} — those units show zero fuel. Add rows on the Production & Fuel tab.</div>}
 
           <Panel title="P&L — fleet, annual">
@@ -1500,7 +1647,9 @@ export default function App() {
             <Stat label="Cost per BCM" value={results.totals.bcm > 0 ? usd2(results.totals.cost / results.totals.bcm) : '—'} sub="all-in O&O" />
             <Stat label="Cost per SMU hr" value={results.totals.smu > 0 ? usd(results.totals.cost / results.totals.smu) : '—'} sub="blended" />
           </div>
+          </>)}
 
+          {tab === 'ops' && (<>
           <Panel title="Fleet composition — by model">
             <div className="scrollx">
             <table className="tbl">
@@ -1513,26 +1662,30 @@ export default function App() {
             </div>
             <div className="note">Equipment population by model. <b>SMU/yr ea.</b> is engine-on hours per machine (Ready + Idle); of which only Ready hours produce BCM. <b>Productivity</b> is BCM/hr — loading rate for excavators, and hauling rate (from the truck cycle model) for trucks. <b>Excess (standby)</b> is units beyond what the haul/production needs that sit on standby: trucks when over-supplied for the haul, and excavators/support when production is capped by an OB target or RKAB quota. PA / UA are annual physical availability and use-of-availability for that model.</div>
           </Panel>
+          </>)}
 
+          {tab === 'results' && (<>
           <div className="rowtop">
             <div className="filter">SLICE (charts below) <Sel value={siteFilter} onChange={setSiteFilter} options={siteOpts} /></div>
           </div>
 
-          <Panel title="Monthly cost by category">
+          <Panel title="Monthly cost by category vs revenue">
             <div className="scrollx">
             <div style={{ minWidth: 720 }}>
             <ResponsiveContainer width="100%" height={300}>
-              <BarChart data={series.rows} margin={{ top: 8, right: 12, left: 8, bottom: 0 }}>
+              <ComposedChart data={series.rows} margin={{ top: 8, right: 12, left: 8, bottom: 0 }}>
                 <CartesianGrid stroke="#332c22" vertical={false} />
                 <XAxis dataKey="mo" tick={{ fill: '#968b78', fontSize: 11 }} axisLine={{ stroke: '#332c22' }} tickLine={false} interval={0} />
                 <YAxis tickFormatter={v => '$' + (v / 1e6).toFixed(1) + 'M'} tick={{ fill: '#968b78', fontSize: 11 }} axisLine={false} tickLine={false} width={44} />
                 <Tooltip content={<TT />} cursor={{ fill: '#ffffff08' }} />
                 {Object.keys(CAT_LABELS).map(k => <Bar key={k} dataKey={k} stackId="a" fill={CAT_COLORS[k]} />)}
-              </BarChart>
+                <Line type="monotone" dataKey="revenue" name="Revenue" stroke="#e8e2d4" strokeWidth={2.5} dot={{ r: 2, fill: '#e8e2d4' }} />
+              </ComposedChart>
             </ResponsiveContainer>
             </div>
             </div>
             <Legenda />
+            <div className="note" style={{ marginTop: 4 }}>Stacked bars are monthly cost by category; the <b>white line is total revenue</b> (production + fuel reimbursement). Where the line sits above the stack, the month is in the black — the gap is the monthly margin.</div>
           </Panel>
 
           <Panel title="Cost structure (annual)">
@@ -1564,7 +1717,9 @@ export default function App() {
             </table>
             <div className="note">Each bucket's cost ÷ BCM moved in this slice (non-production is embedded in fuel, RM and owning). Total is the all-in cost per bank cubic metre; the revenue line is the blended rate earned per BCM.</div>
           </Panel>
+          </>)}
 
+          {tab === 'ops' && (<>
           {(() => {
             const av = availScope === 'fleet' ? { months: results.availMonthly, yr: results.availYr }
               : availScope.startsWith('cls:') ? (results.availClass[availScope.slice(4)] || { months: results.availMonthly, yr: results.availYr })
@@ -1755,7 +1910,7 @@ export default function App() {
               <table className="tbl">
                 <thead><tr><Th id="asset" sort={unitSort} onSort={unitSortOn}>Asset</Th><Th id="model" sort={unitSort} onSort={unitSortOn}>Model</Th><Th id="type" sort={unitSort} onSort={unitSortOn}>Type</Th><Th id="smu" sort={unitSort} onSort={unitSortOn} cls="r">SMU/yr</Th><Th id="bcm" sort={unitSort} onSort={unitSortOn} cls="r">BCM/yr</Th><Th id="rev" sort={unitSort} onSort={unitSortOn} cls="r">Revenue</Th><Th id="f" sort={unitSort} onSort={unitSortOn} cls="r">Fuel</Th><Th id="p" sort={unitSort} onSort={unitSortOn} cls="r">PM</Th><Th id="rp" sort={unitSort} onSort={unitSortOn} cls="r">Repair</Th><Th id="ow" sort={unitSort} onSort={unitSortOn} cls="r">Own/Rent</Th><Th id="t" sort={unitSort} onSort={unitSortOn} cls="r">Total cost</Th><Th id="perHr" sort={unitSort} onSort={unitSortOn} cls="r">Cost/SMU hr</Th></tr></thead>
                 <tbody>
-                  {pageSlice(resultsUnitOrder, unitPage, unitPgSize).map(r => <tr key={r.u.id}><td><button className="linkid" onClick={() => { setDetailUnit(r.u.id); setTab('detail'); }} title="View cost detail">{r.u.assetNo}</button></td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.s)}</td><td className="r">{r.bcm > 0 ? (r.isTruck ? <span className="mut" title="BCM hauled (same material as production — not added to the fleet total)">{num(Math.round(r.bcm))}</span> : num(Math.round(r.bcm))) : '—'}</td><td className="r">{r.rev > 0 ? usdK(r.rev) : '—'}</td><td className="r">{usdK(r.f)}</td><td className="r">{usdK(r.p)}</td><td className="r">{usdK(r.rp)}</td><td className="r">{usdK(r.ow)}</td><td className="r b">{usdK(r.t)}</td><td className="r">{r.perHr != null ? usd(r.perHr) : '—'}</td></tr>)}
+                  {pageSlice(resultsUnitOrder, unitPage, unitPgSize).map(r => <tr key={r.u.id}><td><button className="linkid" onClick={() => { setDetailUnit(r.u.id); setTab('detail'); }} title="View cost detail">{r.u.assetNo}</button></td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.s)}</td><td className="r">{r.bcm > 0 ? (r.isTruck ? <span className="mut" title="BCM hauled (same material as production — not added to the fleet total)">{num(Math.round(r.bcm))}</span> : num(Math.round(r.bcm))) : '—'}</td><td className="r">{r.rev > 0 ? usdK(r.rev) : '—'}</td><td className="r">{usdK(r.f)}</td><td className="r">{usdK(r.p)}</td><td className="r">{usdK(r.rp)}</td><td className="r">{usdK(r.ow)}</td><td className="r b">{usdK(r.t)}</td><td className="r">{r.perHr != null ? usd(r.perHr) : '\u2014'}</td></tr>)}
                 </tbody>
                 <tfoot>
                   {(() => { const T = resultsUnitOrder.reduce((a, r) => { a.s += r.s; if (!r.isTruck) a.bcm += r.bcm; a.rev += r.rev; a.f += r.f; a.p += r.p; a.rp += r.rp; a.ow += r.ow; a.t += r.t; return a; }, { s: 0, bcm: 0, rev: 0, f: 0, p: 0, rp: 0, ow: 0, t: 0 }); return (
@@ -1767,6 +1922,7 @@ export default function App() {
             <Pager total={resultsUnitOrder.length} page={unitPage} size={unitPgSize} setPage={setUnitPage} setSize={setUnitPgSize} />
             <div className="note"><b>Revenue</b> is production revenue (BCM × rate) and is earned only by the loading tools (excavators) — haul trucks and support equipment (dozers, graders) move or enable the same material but don't separately earn, so they show no revenue; fuel reimbursement is a fleet-level revenue line (see KPIs / cost breakdown). <b>BCM/yr</b> is each unit's actual throughput at its post-standby utilisation: produced for excavators, hauled for trucks (shown muted — the same bank volume, so it is not added into the TOTAL, which reflects production at the loading tools). Costs include owning (depreciation / rental) but exclude manpower, allocated at site level. The TOTAL row sums the whole fleet across all pages.</div>
           </Panel>
+          </>)}
         </>)}
 
         {tab === 'compare' && (() => {
@@ -1785,6 +1941,285 @@ export default function App() {
           ];
           const perHrData = cmp.map(c => ({ name: c.name, perHr: c.totals.smu > 0 ? c.totals.cost / c.totals.smu : 0 }));
           return <>
+            <div className="rowtop">
+              <div className="filter">BASELINE <Sel value={compareBase} onChange={setCompareBase} options={scenarios.map(s => ({ v: s.id, l: s.name }))} /></div>
+              <div className="filter">COMPARE <Sel value={cmpWithId} onChange={setCompareWith} options={scenarios.filter(s => s.id !== compareBase).map(s => ({ v: s.id, l: s.name }))} /></div>
+            </div>
+            {(() => {
+              const A = cmpA, B = cmpB; if (!A || !B || A.id === B.id) return <Panel title="Key insights, risks & recommendations"><div className="note">Select two <b>different</b> scenarios (Baseline and Compare, above) to generate commentary on the variance between them.</div></Panel>;
+              const a = A.totals, b = B.totals; const mA = compareMulti[A.id], mB = compareMulti[B.id];
+              const dM = b.margin - a.margin, dMpct = Math.abs(a.margin) > 1 ? dM / Math.abs(a.margin) * 100 : 0;
+              const marginPctA = a.revenue > 0 ? a.margin / a.revenue * 100 : 0, marginPctB = b.revenue > 0 ? b.margin / b.revenue * 100 : 0;
+              const effA = a.fuelLitres > 0 ? a.fuel / a.fuelLitres : 0, effB = b.fuelLitres > 0 ? b.fuel / b.fuelLitres : 0;
+              const rpbA = a.bcm > 0 ? a.revenue / a.bcm : 0, rpbB = b.bcm > 0 ? b.revenue / b.bcm : 0;
+              const paA = A.res.availYr.pa, paB = B.res.availYr.pa, uaA = A.res.availYr.ua, uaB = B.res.availYr.ua, euA = A.res.availYr.eu, euB = B.res.availYr.eu;
+              const avlA = A.res.availYr.ready + A.res.availYr.standby, avlB = B.res.availYr.ready + B.res.availYr.standby;
+              const hA = a.haul || {}, hB = b.haul || {}, spA = hA.spot || {}, spB = hB.spot || {};
+              // decompose the truck cycle so the summary can say WHICH lever moved: distance vs loaded/empty speed vs payload, not just "haul time"
+              const HDA = A.data.haul || {}, HDB = B.data.haul || {};
+              const distA = hA.dist || 0, distB = hB.dist || 0;                       // ecap-weighted avg haul distance (km)
+              const spdLA = hA.spdLoadedEff ?? HDA.speedLoadedKmh ?? 0, spdLB = hB.spdLoadedEff ?? HDB.speedLoadedKmh ?? 0; // effective (revenue/capacity-blended) loaded / empty speed
+              const spdEA = hA.spdEmptyEff ?? HDA.speedEmptyKmh ?? 0, spdEB = hB.spdEmptyEff ?? HDB.speedEmptyKmh ?? 0;
+              const payloadA = hA.payload ?? HDA.truckPayloadBcm ?? 0, payloadB = hB.payload ?? HDB.truckPayloadBcm ?? 0;
+              const tLA = hA.travLoaded || 0, tLB = hB.travLoaded || 0, tEA = hA.travEmpty || 0, tEB = hB.travEmpty || 0;
+              const distDtL = spdLA > 0 ? 60 * (distB - distA) / spdLA : 0;            // loaded-travel change held at A-speed = the distance part
+              const distDtE = spdEA > 0 ? 60 * (distB - distA) / spdEA : 0;            // empty-travel distance part
+              const distDt = distDtL + distDtE;                                        // distance touches BOTH legs
+              const loadedSpdDt = (tLB - tLA) - distDtL;                               // residual of loaded-travel change = the speed part
+              const emptySpdDt = (tEB - tEA) - distDtE;
+              const cycA = hA.cycleMin || 0;
+              const payloadEqDt = payloadA > 0 ? -((payloadB - payloadA) / payloadA) * cycA : 0; // payload change re-expressed as the cycle-time change that gives the same productivity effect (more payload ≈ a shorter cycle)
+              const fuelShareB = b.cost > 0 ? b.fuel / b.cost * 100 : 0;
+              const sg = (v, f) => (v >= 0 ? '+' : '\u2212') + f(Math.abs(v));
+              const fM2 = x => usdM(x), fP = x => x.toFixed(1) + '%', fU2 = x => '$' + x.toFixed(2), fU3 = x => '$' + x.toFixed(3), fMLx = x => (x / 1e6).toFixed(1) + ' ML', fBC = x => (x / 1e6).toFixed(2) + 'M BCM', fMinx = x => x.toFixed(2) + ' min', fNx = x => num(Math.round(x)), fKm = x => x.toFixed(2) + ' km';
+              const smy = (m, k) => m.years.reduce((s, y) => s + (y[k] || 0), 0), endc = m => m.years.length ? m.years[m.years.length - 1].cumFCF : 0;
+              // comprehensive variable ledger — every driver, cost bucket, UA component, cycle leg and cash-flow line (charted or not)
+              const ledger = [
+                ['Equipment units (total)', Object.keys(A.res.byUnitMonth).length, Object.keys(B.res.byUnitMonth).length, fNx, 'num'],
+                ['Excavators / loaders', hA.nLoaders || 0, hB.nLoaders || 0, fNx, 'num'],
+                ['Haul trucks', hA.nTrucks || 0, hB.nTrucks || 0, fNx, 'num'],
+                ['Physical availability (PA)', paA, paB, fP, 'pct'], ['Use of availability (UA)', uaA, uaB, fP, 'pct'], ['Effective utilization (EU)', euA, euB, fP, 'pct'],
+                ['UA drag · rain & slippery', A.totals.sbRain / avlA * 100, B.totals.sbRain / avlB * 100, fP, 'pct'],
+                ['UA drag · fog', A.totals.sbFog / avlA * 100, B.totals.sbFog / avlB * 100, fP, 'pct'],
+                ['UA drag · calendar stoppages', A.totals.sbCal / avlA * 100, B.totals.sbCal / avlB * 100, fP, 'pct'],
+                ['UA drag · operational delays', A.totals.sbDelay / avlA * 100, B.totals.sbDelay / avlB * 100, fP, 'pct'],
+                ['UA drag · deployment surplus', A.totals.sbSurplus / avlA * 100, B.totals.sbSurplus / avlB * 100, fP, 'pct'],
+                ['Excavator productivity', hA.loaderProd || 0, hB.loaderProd || 0, x => fNx(x) + ' BCM/hr', 'num'],
+                ['Truck productivity', hA.pTruck || 0, hB.pTruck || 0, x => fNx(x) + ' BCM/hr', 'num'],
+                ['Truck cycle · loading', hA.loadMin || 0, hB.loadMin || 0, fMinx, 'cyc'],
+                ['Truck cycle · haul loaded', hA.travLoaded || 0, hB.travLoaded || 0, fMinx, 'cyc'],
+                ['Truck cycle · haul empty', hA.travEmpty || 0, hB.travEmpty || 0, fMinx, 'cyc'],
+                ['Truck cycle · total', hA.cycleMin || 0, hB.cycleMin || 0, fMinx, 'cyc'],
+                ['Haul distance', hA.dist || 0, hB.dist || 0, fKm, 'num'],
+                ['Payload', hA.payload || 0, hB.payload || 0, x => x.toFixed(1) + ' BCM', 'num'],
+                ['Total OB volume', a.bcm, b.bcm, fBC, 'big'],
+                ['Revenue / BCM', rpbA, rpbB, fU2, 'usd'],
+                ['Fuel consumption', a.fuelLitres, b.fuelLitres, fMLx, 'big'],
+                ['Fuel price (effective)', effA, effB, fU3, 'usd'],
+                ['Revenue', a.revenue, b.revenue, fM2, 'money'], ['Fuel cost', a.fuel, b.fuel, fM2, 'money'],
+                ['R&M cost', a.pm + a.repair, b.pm + b.repair, fM2, 'money'], ['Owning (deprec. + rental)', a.owning, b.owning, fM2, 'money'],
+                ['Manpower', a.manpower, b.manpower, fM2, 'money'], ['Overhead', a.other, b.other, fM2, 'money'],
+                ['Loss on disposal (impairment)', a.impair || 0, b.impair || 0, fM2, 'money'],
+                ['Total cost', a.cost, b.cost, fM2, 'money'], ['Gross profit', a.margin, b.margin, fM2, 'money'], ['Margin %', marginPctA, marginPctB, fP, 'pct'],
+              ];
+              if (mA && mB) { ledger.push(['EBITDA (Σ ' + mA.nYears + 'yr)', smy(mA, 'ebitda'), smy(mB, 'ebitda'), fM2, 'money'], ['Replacement capex (Σ)', smy(mA, 'replCapex'), smy(mB, 'replCapex'), fM2, 'money'], ['Growth capex (Σ)', smy(mA, 'growthCapex'), smy(mB, 'growthCapex'), fM2, 'money'], ['Salvage proceeds (Σ)', smy(mA, 'salvage'), smy(mB, 'salvage'), fM2, 'money'], ['Cumulative FCF (end)', endc(mA), endc(mB), fM2, 'money']); }
+              const material = [], flat = [];
+              for (const [label, va, vb, fmt, kind] of ledger) { const d = vb - va, dp = Math.abs(va) > 1e-9 ? d / Math.abs(va) * 100 : 0; const mat = kind === 'pct' ? Math.abs(d) >= 0.2 : (Math.abs(d) > 1e-6 && Math.abs(dp) >= 1); if (mat) material.push(`${label}: ${fmt(va)} → ${fmt(vb)} (${d >= 0 ? '+' : '\u2212'}${fmt(Math.abs(d))}${kind === 'pct' ? ' pp' : (Math.abs(va) > 1e-9 ? ', ' + (dp >= 0 ? '+' : '\u2212') + Math.abs(dp).toFixed(0) + '%' : '')})`); else flat.push(label); }
+              // executive summary — plain-English narrative (figures woven in, full ledger collapsible below)
+              const buckets = [['fuel', b.fuel - a.fuel], ['R&M', (b.pm + b.repair) - (a.pm + a.repair)], ['owning', b.owning - a.owning], ['manpower', b.manpower - a.manpower], ['overhead', b.other - a.other]];
+              const topB = buckets.slice().sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]))[0];
+              const effPI = (effB - effA) * a.fuelLitres, volI = (b.fuelLitres - a.fuelLitres) * effA;
+              const dRev = b.revenue - a.revenue, dCost = b.cost - a.cost, dPT = (hB.pTruck || 0) - (hA.pTruck || 0);
+              // ===== executive summary: rank the biggest movers, drill into the dominant one (bilingual EN / ID) =====
+              const L = execLang === 'id';
+              const usM = x => '$' + (Math.abs(x) / 1e6).toFixed(1) + (L ? ' jt' : 'M');
+              const pct0 = x => Math.abs(x).toFixed(0) + '%';
+              const tr = (en, id) => L ? id : en;
+              // attribute the profit move: volume vs realised rate vs cost
+              const dVolRev = (b.bcm - a.bcm) * rpbA, dRateRev = (rpbB - rpbA) * b.bcm;
+              const revStory = Math.abs(dRev) >= Math.abs(dCost) * 0.8;
+              const primary = revStory ? (Math.abs(dVolRev) >= Math.abs(dRateRev) ? 'volume' : 'rate') : 'cost';
+              // decompose ΔBCM → PA / UA-by-cause / productivity-by-leg (productivity only bites when trucks are the binding constraint)
+              const dBcm = b.bcm - a.bcm;
+              const bcmUA = uaA > 0 ? a.bcm * (uaB / uaA - 1) : 0;
+              const bcmPA = paA > 0 ? a.bcm * (paB / paA - 1) : 0;
+              const bcmProd = dBcm - bcmUA - bcmPA;
+              const uaCause = [['rain', (B.totals.sbRain / (avlB || 1)) - (A.totals.sbRain / (avlA || 1))], ['delay', (B.totals.sbDelay / (avlB || 1)) - (A.totals.sbDelay / (avlA || 1))], ['cal', (B.totals.sbCal / (avlB || 1)) - (A.totals.sbCal / (avlA || 1))]];
+              const legArr = [['loading', (hB.loadMin || 0) - (hA.loadMin || 0)], ['distance', distDt], ['loadedSpeed', loadedSpdDt], ['emptySpeed', emptySpdDt], ['queue', (spB.queue || 0) - (spA.queue || 0)], ['spot & dump', ((spB.spotLoad || 0) + (spB.spotDump || 0) + (spB.dump || 0)) - ((spA.spotLoad || 0) + (spA.spotDump || 0) + (spA.dump || 0))], ['payload', payloadEqDt]];
+              const legDen = legArr.reduce((s, l) => s + Math.abs(l[1]), 0) || 1;
+              // identify WHICH operational-delay sub-cause actually moved (rest, prayer, refuel, front/disposal setup, disturbance…) so the summary names it, not the generic bucket
+              const DELAY_LBL = { meal: ['rest / meal breaks', 'waktu istirahat / makan'], fridayPray: ['Friday-prayer time', 'waktu sholat Jumat'], dailyPray: ['daily-prayer breaks', 'waktu sholat harian'], refueling: ['refuelling stops', 'waktu pengisian BBM'], safety: ['safety / toolbox meetings', 'rapat safety / K3'], blasting: ['blasting stops', 'penghentian peledakan'], shiftChange: ['shift-change time', 'waktu pergantian shift'], prepareFront: ['loading-area (front) setup', 'persiapan area muat (front)'], prepareDisposal: ['dump-area (disposal) setup', 'persiapan area buang (disposal)'], gangguan: ['operational disturbances', 'gangguan operasional'], addedStandby: ['extra standby (low-UA scenario lever)', 'standby tambahan (lever skenario UA rendah)'] };
+              const dHours = data => { const o = {}; const u = data.util || {}; const yr = data.year; for (const pid in u) { const sh = u[pid][yr] || u[pid][Object.keys(u[pid])[0]]; if (!sh || !sh.delays) continue; for (let m = 0; m < 12; m++) { const cd = new Date(+(yr || 2026), m + 1, 0).getDate(); const shifts = (sh.shiftsPerDay || 0) * cd, wks = cd / 7; for (const k in sh.delays) { const d = sh.delays[k]; if (!d) continue; o[k] = (o[k] || 0) + (d.per === 'week' ? wks : shifts) * (d.times || 1) * (d.min || 0) / 60; } } } return o; };
+              const delayField = (data, k) => { const u = data.util || {}; const yr = data.year; for (const pid in u) { const sh = u[pid][yr] || u[pid][Object.keys(u[pid])[0]]; const d = sh && sh.delays && sh.delays[k]; if (d) return d; } return null; };
+              const dItemDet = k => { const da = delayField(A.data, k), db = delayField(B.data, k); const mA0 = da ? (da.min || 0) : 0, mB0 = db ? (db.min || 0) : 0; const tms = (db && db.times) || (da && da.times) || 1; const wk = (db && db.per === 'week') || (da && da.per === 'week'); return mA0 + '\u2192' + mB0 + ' min' + (tms > 1 ? ' \u00d7' + tms : '') + (wk ? tr('/week', '/minggu') : tr('/shift', '/shift')); };
+              const dhA = dHours(A.data), dhB = dHours(B.data);
+              const delayMovers = []; for (const k of new Set([...Object.keys(dhA), ...Object.keys(dhB)])) { const dv = (dhB[k] || 0) - (dhA[k] || 0); if (Math.abs(dv) > 1 && DELAY_LBL[k]) delayMovers.push({ k, dv }); }
+              delayMovers.sort((x, y) => Math.abs(y.dv) - Math.abs(x.dv)); const top2 = delayMovers.slice(0, 2); const topDelay = top2[0] || null;
+              const delaySub = topDelay ? (top2.length > 1
+                ? { w: ['more operational standby / delays', 'lebih banyak standby / delay operasional'], g: ['less operational standby / delays', 'lebih sedikit standby / delay operasional'], det: () => top2.map(d => (L ? DELAY_LBL[d.k][1] : DELAY_LBL[d.k][0]) + ' ' + dItemDet(d.k)).join('; ') }
+                : { w: ['more ' + DELAY_LBL[topDelay.k][0], 'lebih banyak ' + DELAY_LBL[topDelay.k][1]], g: ['less ' + DELAY_LBL[topDelay.k][0], 'lebih sedikit ' + DELAY_LBL[topDelay.k][1]], det: () => dItemDet(topDelay.k) }) : null;
+              // identify WHICH calendar stoppage moved and in WHICH month (holidays / fasting / client-directed stops are per-month arrays)
+              const MON = L ? ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'] : ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+              const CAL_COMP = [['holidayDays', ['public holidays', 'hari libur']], ['fastingDays', ['fasting-period stops', 'stop bulan puasa']], ['stopClientDays', ['client-directed stops', 'stop atas perintah klien']]];
+              const calField = (data, ak, m) => { const u = data.util || {}; const yr = data.year; for (const pid in u) { const sh = u[pid][yr] || u[pid][Object.keys(u[pid])[0]]; if (sh && Array.isArray(sh[ak])) return sh[ak][m] || 0; } return 0; };
+              let topCal = null; for (const [ak] of CAL_COMP) for (let m = 0; m < 12; m++) { const dv = calField(B.data, ak, m) - calField(A.data, ak, m); if (Math.abs(dv) > 1e-9 && (!topCal || Math.abs(dv) > Math.abs(topCal.dv))) topCal = { ak, m, dv, va: calField(A.data, ak, m), vb: calField(B.data, ak, m) }; }
+              const fmtD = x => (x % 1 ? x.toFixed(1) : x.toFixed(0));
+              const calSub = topCal ? (() => { const comp = CAL_COMP.find(c => c[0] === topCal.ak)[1]; const mon = MON[topCal.m]; return { w: ['more ' + comp[0] + ' in ' + mon, 'lebih banyak ' + comp[1] + ' di ' + mon], g: ['fewer ' + comp[0] + ' in ' + mon, 'lebih sedikit ' + comp[1] + ' di ' + mon], det: () => fmtD(topCal.va) + '\u2192' + fmtD(topCal.vb) + tr(' days', ' hari') + ' (' + mon + ')' }; })() : null;
+              // PA drill-down: name whether availability moved on scheduled (PM) or unplanned (breakdown) maintenance
+              const maintField = (data, k) => { const u = data.util || {}; const yr = data.year; for (const pid in u) { const sh = u[pid][yr] || u[pid][Object.keys(u[pid])[0]]; if (sh && sh[k] != null) return sh[k]; } return 0; };
+              const dSched = maintField(B.data, 'schedMaintPct') - maintField(A.data, 'schedMaintPct'), dUnsched = maintField(B.data, 'unschedMaintPct') - maintField(A.data, 'unschedMaintPct');
+              const paSub = (Math.abs(dSched) > 1e-9 || Math.abs(dUnsched) > 1e-9) ? (Math.abs(dUnsched) >= Math.abs(dSched)
+                ? { w: ['lower availability — more unplanned breakdowns', 'ketersediaan turun — lebih banyak breakdown tak terencana'], g: ['higher availability — fewer unplanned breakdowns', 'ketersediaan naik — lebih sedikit breakdown'], det: () => (maintField(A.data, 'unschedMaintPct') * 100).toFixed(1) + '%\u2192' + (maintField(B.data, 'unschedMaintPct') * 100).toFixed(1) + tr('% unplanned downtime (of calendar)', '% downtime tak terencana (dari kalender)') }
+                : { w: ['lower availability — more scheduled / PM downtime', 'ketersediaan turun — lebih banyak downtime PM terjadwal'], g: ['higher availability — less PM downtime', 'ketersediaan naik — lebih sedikit downtime PM'], det: () => (maintField(A.data, 'schedMaintPct') * 100).toFixed(1) + '%\u2192' + (maintField(B.data, 'schedMaintPct') * 100).toFixed(1) + tr('% scheduled maintenance (of calendar)', '% maintenance terjadwal (dari kalender)') }) : null;
+              const drivers = [];
+              const uaDen = uaCause.reduce((s, c) => s + Math.abs(c[1]), 0) || 1;
+              // a cause is only a real driver if its own standby HOURS actually moved — otherwise a 14.4%→14.4% "reason" is just a denominator artifact (treat as flat)
+              const sbA0 = { rain: A.totals.sbRain, delay: A.totals.sbDelay, cal: A.totals.sbCal }, sbB0 = { rain: B.totals.sbRain, delay: B.totals.sbDelay, cal: B.totals.sbCal };
+              const causeChanged = k => Math.abs((sbB0[k] || 0) - (sbA0[k] || 0)) > Math.max(150, 0.01 * Math.abs(sbA0[k] || 0));
+              if (Math.abs(bcmPA) > 0.003 * a.bcm && Math.abs(paB - paA) > 0.1) drivers.push(paSub ? { key: 'pa', bcm: bcmPA, sub: paSub } : { key: 'pa', bcm: bcmPA });
+              for (const [k, dv] of uaCause) { const im = bcmUA * (dv / uaDen); if (Math.abs(im) > a.bcm * 0.002 && causeChanged(k)) { const sub = k === 'delay' ? delaySub : k === 'cal' ? calSub : null; drivers.push(sub ? { key: k, bcm: im, sub } : { key: k, bcm: im }); } }
+              for (const [k, dl] of legArr) { const im = bcmProd * (Math.abs(dl) / legDen) * (dl >= 0 ? 1 : -1); if (Math.abs(im) > a.bcm * 0.002 && Math.abs(dl) > 1e-6) drivers.push({ key: k, bcm: im }); }
+              drivers.sort((x, y) => Math.abs(y.bcm) - Math.abs(x.bcm));
+              const topR = drivers.filter(d => Math.sign(d.bcm) === Math.sign(dBcm)).slice(0, 5);
+              // granular bilingual labels + the specific metric behind each driver
+              const DL = {
+                pa: { w: ['lower machine availability (more breakdowns / PM downtime)', 'ketersediaan alat lebih rendah (lebih banyak breakdown / PM)'], g: ['higher machine availability', 'ketersediaan alat lebih tinggi'], det: () => 'PA ' + paA.toFixed(0) + '%\u2192' + paB.toFixed(0) + '%' },
+                rain: { w: ['higher rain / wet-weather standby', 'durasi standby hujan lebih tinggi'], g: ['lower rain / wet-weather standby', 'durasi standby hujan lebih rendah'], det: () => (A.totals.sbRain / (avlA || 1) * 100).toFixed(1) + '%\u2192' + (B.totals.sbRain / (avlB || 1) * 100).toFixed(1) + tr('% of avail. time', '% waktu tersedia') },
+                delay: { w: ['more operational delays / breaks', 'lebih banyak delay operasional / istirahat'], g: ['fewer operational delays / breaks', 'lebih sedikit delay operasional / istirahat'], det: () => (A.totals.sbDelay / (avlA || 1) * 100).toFixed(1) + '%\u2192' + (B.totals.sbDelay / (avlB || 1) * 100).toFixed(1) + tr('% of avail. time', '% waktu tersedia') },
+                cal: { w: ['more calendar stoppages (holidays / client stops)', 'lebih banyak penghentian kalender (libur / stop klien)'], g: ['fewer calendar stoppages', 'lebih sedikit penghentian kalender'], det: () => (A.totals.sbCal / (avlA || 1) * 100).toFixed(1) + '%\u2192' + (B.totals.sbCal / (avlB || 1) * 100).toFixed(1) + '%' },
+                loading: { w: ['slower loading at the face', 'pemuatan di front lebih lambat'], g: ['faster loading at the face', 'pemuatan di front lebih cepat'], det: () => (hA.loadMin || 0).toFixed(2) + '\u2192' + (hB.loadMin || 0).toFixed(2) + ' min' },
+                distance: { w: ['a longer haul distance', 'jarak angkut lebih jauh'], g: ['a shorter haul distance', 'jarak angkut lebih dekat'], det: () => distA.toFixed(2) + '\u2192' + distB.toFixed(2) + tr(' km avg one-way (adds time on both the loaded and empty legs)', ' km rata-rata sekali jalan (menambah waktu pada leg bermuatan & kosong)') },
+                loadedSpeed: { w: ['slower loaded-haul speed', 'kecepatan angkut bermuatan lebih lambat'], g: ['faster loaded-haul speed', 'kecepatan angkut bermuatan lebih cepat'], det: () => spdLA.toFixed(0) + '\u2192' + spdLB.toFixed(0) + tr(' km/h loaded', ' km/jam bermuatan') },
+                emptySpeed: { w: ['slower empty-return speed', 'kecepatan kembali (kosong) lebih lambat'], g: ['faster empty-return speed', 'kecepatan kembali (kosong) lebih cepat'], det: () => spdEA.toFixed(0) + '\u2192' + spdEB.toFixed(0) + tr(' km/h empty', ' km/jam kosong') },
+                queue: { w: ['longer queuing time (lower productivity)', 'waktu antri lebih lama (produktivitas turun)'], g: ['shorter queuing time (higher productivity)', 'waktu antri lebih singkat (produktivitas naik)'], det: () => (spA.queue || 0).toFixed(2) + '\u2192' + (spB.queue || 0).toFixed(2) + ' min' },
+                'spot & dump': { w: ['longer spotting & dumping (working-area setup)', 'spotting & dumping lebih lama (setup area kerja)'], g: ['shorter spotting & dumping', 'spotting & dumping lebih singkat'], det: () => ((spA.spotLoad || 0) + (spA.spotDump || 0) + (spA.dump || 0)).toFixed(2) + '\u2192' + ((spB.spotLoad || 0) + (spB.spotDump || 0) + (spB.dump || 0)).toFixed(2) + ' min' },
+                payload: { w: ['lower truck payload per trip', 'muatan per rit truk lebih rendah'], g: ['higher truck payload per trip', 'muatan per rit truk lebih tinggi'], det: () => payloadA.toFixed(0) + '\u2192' + payloadB.toFixed(0) + tr(' BCM/trip', ' BCM/rit') },
+              };
+              const lblOf = d => { const src = d.sub || DL[d.key]; return (d.bcm < 0 ? src.w : src.g)[L ? 1 : 0]; };
+              const detOf = d => (d.sub || DL[d.key]).det();
+              const bkt = { fuel: tr('fuel', 'BBM'), 'R&M': 'R&M', owning: tr('owning', 'kepemilikan'), manpower: tr('manpower', 'tenaga kerja'), overhead: tr('overhead', 'overhead') };
+              const exec = [];
+              // 1 — headline: profit + the single biggest cause (or "flat" when the P&L barely moves)
+              const flatPnl = Math.abs(dM) < Math.max(0.005 * Math.abs(a.margin), 1e5);   // <0.5% of base margin or <$0.1M ⇒ no real P&L variance
+              const causeWord = primary === 'volume' ? tr('lower production volume', 'volume produksi lebih rendah') : primary === 'rate' ? tr('a softer realised rate per BCM', 'tarif realisasi per BCM yang lebih rendah') : tr('higher operating cost', 'biaya operasi yang lebih tinggi');
+              if (flatPnl) {
+                exec.push(tr('Profitability is broadly flat', 'Profitabilitas relatif datar') + ' (' + marginPctB.toFixed(0) + tr('% margin, unchanged vs base)', '% margin, tidak berubah vs base)') + tr(' — the P&L is essentially the same; any difference is below.', ' — laba-rugi pada dasarnya sama; perbedaan ada di bawah.'));
+              } else {
+                exec.push(tr('Profitability', 'Profitabilitas') + ' ' + (dM < 0 ? tr('falls', 'turun') : tr('rises', 'naik')) + ' ' + usM(dM) + ' (' + (dM < 0 ? '\u2212' : '+') + pct0(dMpct) + ' ' + tr('vs base', 'vs base') + '), ' + tr('to a', 'menjadi') + ' ' + marginPctB.toFixed(0) + tr('% margin — driven mainly by ', '% margin — terutama didorong oleh ') + causeWord + '.');
+              }
+              // 2 — drill into the dominant cause (only when the P&L actually moved)
+              if (!flatPnl && primary === 'volume' && Math.abs(dBcm) > 0.005 * a.bcm && topR.length) {
+                exec.push(tr('Volume', 'Volume') + ' ' + (dBcm < 0 ? tr('falls', 'turun') : tr('rises', 'naik')) + ' ' + pct0(dBcm / a.bcm * 100) + ' (' + (a.bcm / 1e6).toFixed(1) + '\u2192' + (b.bcm / 1e6).toFixed(1) + tr(' M BCM', ' jt BCM') + '). ' + (topR.length > 1 ? tr('The ' + topR.length + ' biggest reasons', topR.length + ' penyebab terbesar') : tr('Main reason', 'Penyebab utama')) + ':');
+                topR.forEach((d, i) => { const sh = Math.abs(dBcm) > 1 ? Math.round(d.bcm / dBcm * 100) : 0; exec.push('\u2003' + (i + 1) + ') ' + lblOf(d) + ' \u2014 ' + detOf(d) + (sh > 0 ? ' (~' + sh + tr('% of the change', '% dari perubahan') + ')' : '')); });
+              } else if (!flatPnl && primary === 'rate') {
+                exec.push(tr('Realised rate falls', 'Tarif realisasi turun') + ' $' + rpbA.toFixed(2) + '\u2192$' + rpbB.toFixed(2) + tr('/BCM — a commercial / quota effect, not operational.', '/BCM — efek komersial / kuota, bukan operasional.'));
+              } else if (!flatPnl && primary === 'cost') {
+                const buckets = [['fuel', b.fuel - a.fuel], ['R&M', (b.pm + b.repair) - (a.pm + a.repair)], ['owning', b.owning - a.owning], ['manpower', b.manpower - a.manpower], ['overhead', b.other - a.other]].sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]));
+                const topB = buckets[0];
+                // drill the top cost bucket into its most granular cause
+                let sub = '';
+                if (topB[0] === 'fuel') { const effA = a.fuelLitres > 0 ? a.fuel / a.fuelLitres : (A.data.rates.fuelPrice || 0), effB = b.fuelLitres > 0 ? b.fuel / b.fuelLitres : (B.data.rates.fuelPrice || 0); const priceImp = (effB - effA) * b.fuelLitres, volImp = effA * (b.fuelLitres - a.fuelLitres); sub = Math.abs(priceImp) >= Math.abs(volImp) ? tr('mostly price: diesel $', 'terutama harga: solar $') + effA.toFixed(2) + '\u2192$' + effB.toFixed(2) + '/L' : tr('mostly volume: ', 'terutama volume: ') + (a.fuelLitres / 1e6).toFixed(1) + '\u2192' + (b.fuelLitres / 1e6).toFixed(1) + tr(' ML burned', ' ML terpakai'); }
+                else if (topB[0] === 'R&M') { const dPm = b.pm - a.pm, dRep = b.repair - a.repair; sub = Math.abs(dRep) >= Math.abs(dPm) ? tr('mostly unplanned repairs ', 'terutama perbaikan tak terencana ') + usM(dRep) : tr('mostly scheduled PM / components ', 'terutama PM / komponen terjadwal ') + usM(dPm); }
+                else if (topB[0] === 'owning') { const dDep = b.dep - a.dep, dRent = b.rent - a.rent; sub = Math.abs(dRent) >= Math.abs(dDep) ? tr('mostly rental ', 'terutama sewa ') + usM(dRent) : tr('mostly depreciation (capex/replacement) ', 'terutama depresiasi (capex/replacement) ') + usM(dDep); }
+                else if (topB[0] === 'overhead') { sub = '$' + (a.other / 1e6).toFixed(1) + 'M\u2192$' + (b.other / 1e6).toFixed(1) + tr('M fixed overhead', 'jt overhead tetap'); }
+                exec.push(tr('Revenue is broadly flat — this is a cost story. Biggest mover: ', 'Pendapatan relatif datar — ini soal biaya. Penggerak terbesar: ') + bkt[topB[0]] + ' ' + (topB[1] > 0 ? tr('rises', 'naik') : tr('falls', 'turun')) + ' ' + usM(topB[1]) + (sub ? ' (' + sub + ')' : '') + '.');
+              }
+              // 3 — cash flow: headline + up to 3 ranked drivers (EBITDA, working capital, capex, disposal proceeds), same format as the P&L reasons; flat when immaterial
+              if (mA && mB) { const dF = endc(mB) - endc(mA);
+                const cfFlat = Math.abs(dF) < Math.max(1e6, 0.02 * Math.abs(endc(mA) || 1));
+                if (cfFlat) {
+                  exec.push(tr('Cash flow is broadly flat over ', 'Arus kas relatif datar selama ') + mB.nYears + tr('yr — cumulative free cash flow is essentially unchanged vs base.', ' thn — arus kas bebas kumulatif pada dasarnya tidak berubah vs base.'));
+                } else {
+                  const dEb = smy(mB, 'ebitda') - smy(mA, 'ebitda');
+                  const dWc = -((smy(mB, 'dNWC')) - (smy(mA, 'dNWC')));    // +ve = working-capital release (cash in), −ve = drain
+                  const dCx = -((smy(mB, 'capex')) - (smy(mA, 'capex')));  // +ve = less capex (cash in)
+                  const dSv = (smy(mB, 'salvage')) - (smy(mA, 'salvage'));  // +ve = more disposal / salvage proceeds
+                  const arCh = Math.round(mB.arDays) !== Math.round(mA.arDays), apCh = Math.round(mB.apDays) !== Math.round(mA.apDays);
+                  const wcTerm = arCh ? (tr('AR ', 'AR ') + Math.round(mA.arDays) + '\u2192' + Math.round(mB.arDays) + 'd') : apCh ? (tr('AP ', 'AP ') + Math.round(mA.apDays) + '\u2192' + Math.round(mB.apDays) + 'd') : '';
+                  const cfD = [
+                    { v: dEb, up: tr('higher cumulative EBITDA', 'EBITDA kumulatif lebih tinggi'), dn: tr('lower cumulative EBITDA', 'EBITDA kumulatif lebih rendah') },
+                    { v: dWc, up: tr('a working-capital release', 'pelepasan modal kerja') + (wcTerm ? ' (' + wcTerm + ')' : ''), dn: tr('a working-capital drain', 'beban modal kerja') + (wcTerm ? ' (' + wcTerm + ')' : '') },
+                    { v: dCx, up: tr('lower replacement capex', 'capex peremajaan lebih rendah'), dn: tr('higher replacement capex', 'capex peremajaan lebih tinggi') },
+                    { v: dSv, up: tr('disposal / salvage proceeds', 'hasil penjualan / salvage'), dn: tr('lower disposal proceeds', 'hasil penjualan lebih rendah') },
+                  ].filter(d => Math.sign(d.v) === Math.sign(dF) && Math.abs(d.v) > Math.max(0.5e6, 0.04 * Math.abs(dF))).sort((x, y) => Math.abs(y.v) - Math.abs(x.v)).slice(0, 3);
+                  exec.push(tr('Cash flow', 'Arus kas') + ' ' + (dF < 0 ? tr('weakens', 'melemah') : tr('improves', 'membaik')) + ': ' + tr('cumulative free cash flow over ', 'arus kas bebas kumulatif selama ') + mB.nYears + tr('yr ', ' thn ') + (dF < 0 ? tr('falls', 'turun') : tr('rises', 'naik')) + ' ' + usM(dF) + '.' + (cfD.length ? ' ' + (cfD.length > 1 ? tr('The ' + cfD.length + ' biggest drivers', cfD.length + ' penggerak terbesar') : tr('Main driver', 'Penggerak utama')) + ':' : ''));
+                  cfD.forEach((d, i) => { const sh = Math.abs(dF) > 1 ? Math.round(d.v / dF * 100) : 0; exec.push('\u2003' + (i + 1) + ') ' + (d.v >= 0 ? d.up : d.dn) + ' ' + usM(d.v) + (sh > 0 ? ' (~' + sh + tr('% of the change', '% dari perubahan') + ')' : '')); });
+                } }
+              if (exec.length === 1 && !material.length) exec.push(tr('Beyond that, the two scenarios are economically very similar.', 'Selain itu, kedua skenario secara ekonomi sangat mirip.'));
+              const flatLine = flat.length ? `Broadly unchanged (≤1%): ${flat.join(', ')}.` : null;
+              // RISKS
+              const risks = [];
+              if (marginPctB < 10) risks.push(tr(`Margin is thin at ${marginPctB.toFixed(1)}% — little buffer against further cost or rate shocks.`, `Margin tipis di ${marginPctB.toFixed(1)}% — sedikit ruang terhadap kenaikan biaya atau tekanan tarif.`));
+              if (dM < -0.01 * Math.abs(a.margin)) risks.push(tr(`Profit erodes ${usdM(Math.abs(dM))} vs baseline; if this is a plausible downside it is a live exposure.`, `Laba tergerus ${usdM(Math.abs(dM))} vs baseline; bila ini skenario yang masuk akal, ini eksposur nyata.`));
+              if (mA && mB && (endc(mB) - endc(mA)) < -1) risks.push(tr(`Cumulative ${mB.nYears}-yr free cash flow is ${usdM(Math.abs(endc(mB) - endc(mA)))} lower than baseline (${usdM(endc(mA))} → ${usdM(endc(mB))}).`, `Arus kas bebas kumulatif ${mB.nYears} thn ${usdM(Math.abs(endc(mB) - endc(mA)))} lebih rendah dari baseline (${usdM(endc(mA))} → ${usdM(endc(mB))}).`));
+              if (fuelShareB > 28 && Math.abs(effB - effA) > 0.01) risks.push(tr(`Fuel is ${fuelShareB.toFixed(0)}% of all-in cost and the swing is price-led — heavy diesel exposure; absent a pass-through clause it lands on margin.`, `BBM ${fuelShareB.toFixed(0)}% dari total biaya dan pergerakannya dipicu harga — eksposur diesel besar; tanpa klausul pass-through, beban jatuh ke margin.`));
+              if ((hB.trucksExcess || 0) >= 2) risks.push(tr(`~${Math.round(hB.trucksExcess)} surplus trucks carry ownership cost while idle (UA ${uaB.toFixed(0)}%).`, `~${Math.round(hB.trucksExcess)} truk surplus menanggung biaya kepemilikan saat menganggur (UA ${uaB.toFixed(0)}%).`));
+              if (hB.capped) risks.push(tr(`Production is capped below capacity (quota/target), so excavators and support gear are under-deployed.`, `Produksi dibatasi di bawah kapasitas (kuota/target), sehingga excavator & alat pendukung kurang terdeploy.`));
+              if (rpbB < rpbA - 0.02) risks.push(tr(`Realised $/BCM falls — rate or quota pressure compressing unit economics.`, `$/BCM realisasi turun — tekanan tarif atau kuota menekan ekonomi per unit.`));
+              if (!risks.length) risks.push(tr('No material risks flagged by the variance thresholds.', 'Tidak ada risiko material yang terdeteksi oleh ambang varians.'));
+              // option modelling: derive a new scenario from B and jump the comparison to it
+              const surplusTrucks = Math.round(hB.trucksExcess || 0), surplusLoaders = Math.round(hB.loadersExcess || 0);
+              const sellApply = d => { const isTk = mid => { const m = d.models.find(x => x.id === mid); return /oht|truck|hauler|dump|prime mover/i.test((m && m.category) || ''); }; const isLd = mid => { const bb = d.burnRates.find(x => x.modelId === mid); return bb && (bb.productivity || 0) > 0; }; const meter = u => { const al = d.allocations.find(a => a.unitId === u.id); return al && al.startSmu != null ? al.startSmu : 0; }; const drop = (pred, n) => { if (n < 1) return; const cand = d.units.filter(u => u.type === 'own' && pred(u.modelId)).sort((x, y) => meter(y) - meter(x)).slice(0, n); const ids = new Set(cand.map(u => u.id)); d.units = d.units.filter(u => !ids.has(u.id)); d.allocations = d.allocations.filter(a => !ids.has(a.unitId)); }; drop(isTk, surplusTrucks); drop(isLd, surplusLoaders); };
+              const addOptionScenario = (label, applyFn) => { const src = scenarios.find(s => s.id === B.id) || active; const dd = structuredClone(src.data); applyFn(dd); const sid = 'sc' + Date.now(); setScenarios(p => [...p, { id: sid, name: src.name + ' + ' + label, data: dd }]); setCompareBase(src.id); setCompareWith(sid); };
+              // ---- Divest planner: per-unit net book value + web-grounded, editable resale estimate ----
+              const _salvPct = (B.data.rates.salvagePct != null ? B.data.rates.salvagePct : 0.05);
+              const _yStart = new Date(B.data.year, 0, 1);
+              const _ageMo = u => Math.max(0, (_yStart - new Date(u.acquisitionDate || _yStart)) / (1000 * 60 * 60 * 24 * 30.44));
+              const nbvOf = u => { const cap = u.acquisitionCost || 0; const sv = cap * _salvPct; const life = u.lifetimeMonths || 1; return cap - (cap - sv) * Math.min(1, _ageMo(u) / life); };
+              const remLifeOf = u => Math.max(0, 1 - Math.min(1, _ageMo(u) / (u.lifetimeMonths || 1)));
+              const modelCode = u => { const m = B.data.models.find(x => x.id === u.modelId); return (m && (m.code || m.name)) || u.modelId; };
+              // representative used-market values (web-grounded: MachineryTrader / Machineryline listings, Jan 2026), scaled by remaining life — fully editable
+              const resaleAnchor = u => { const m = B.data.models.find(x => x.id === u.modelId); const s = (((m && (m.code || m.name)) || '') + ' ' + ((m && m.category) || '')).toLowerCase(); return /6020|shovel|hydraulic mining/.test(s) ? 2500000 : /777|oht|off-highway|hauler|haul truck|dump/.test(s) ? 600000 : /\bd9\b/.test(s) ? 400000 : /16m|grader/.test(s) ? 300000 : /\bd6\b/.test(s) ? 180000 : (u.acquisitionCost || 0) * 0.3; };
+              const defaultResale = u => Math.max(10000, Math.round(resaleAnchor(u) * Math.min(1, Math.max(0.2, 0.35 + 0.65 * remLifeOf(u))) / 5000) * 5000);
+              const divCand = B.data.units.filter(u => u.type === 'own').map(u => ({ u, nbv: nbvOf(u), resaleDef: defaultResale(u), model: modelCode(u) })).sort((x, y) => x.nbv - y.nbv).slice(0, Math.min(24, Math.max(8, (surplusTrucks + surplusLoaders) + 4)));
+              const divEffSell = (uid, idx) => divestSell[uid] !== undefined ? divestSell[uid] : (idx < (surplusTrucks + surplusLoaders));
+              const divResale = c => divestResale[c.u.id] != null ? divestResale[c.u.id] : c.resaleDef;
+              const applyDivest = () => { const picks = divCand.filter((c, idx) => divEffSell(c.u.id, idx)).map(c => ({ unitId: c.u.id, proceeds: Math.max(0, divResale(c)), sell: true })); if (!picks.length) return; const src = scenarios.find(s => s.id === B.id) || active; const dd = structuredClone(src.data); dd.disposals = picks; dd.disposalYear = dd.year; const sid = 'sc' + Date.now(); setScenarios(p => [...p, { id: sid, name: src.name + ' + sell ' + picks.length + ' unit' + (picks.length > 1 ? 's' : ''), data: dd }]); setCompareBase(src.id); setCompareWith(sid); setDivestOpen(false); };
+              // MANAGEMENT OPTIONS (each with pros / cons; some carry a one-click scenario)
+              const options = [];
+              const surplusN = surplusTrucks + surplusLoaders;
+              if (surplusN >= 2) {
+                options.push({ title: `Sell / divest surplus units (~${surplusN})`, planner: true, pros: ['One-off cash inflow from the used-equipment sale (improves near-term FCF and liquidity).', 'Removes ongoing depreciation, insurance, registration and standby ownership cost of idle assets.', 'Frees up capital and yard/maintenance capacity; lifts return on capital employed.'], cons: ['Likely a loss on disposal / impairment if sale price is below net book value (P&L hit, though the cash effect is only the shortfall vs proceeds).', 'Loses surge capacity and breakdown cover — costly to re-acquire if volume or quota later recovers.', 'If the units are pledged as bank collateral, a sale may need lender consent, breach the security / borrowing-base covenant, or trigger partial debt repayment.', 'Used heavy-equipment market can be thin and discounted; possible tax on the disposal.'] });
+                options.push({ title: 'Off-hire / sublease or redeploy the surplus', pros: ['Generates rental income or cuts idle cost while RETAINING ownership — bank collateral and balance sheet stay intact.', 'Fully reversible if volume returns; keeps the fleet available for ramp-up.'], cons: ['May be hard to place units; mobilisation, transport and recommissioning costs.', 'Wear, R&M and depreciation continue; counterparty / credit risk on any sublease.'] });
+                options.push({ title: 'Retain as standby (status quo)', pros: ['Maximum flexibility for volume / quota upside and breakdown cover.', 'No impairment; collateral and lending arrangements untouched.'], cons: ['Idle units keep accruing depreciation and standing ownership cost.', 'Capital tied up in non-earning assets — drags ROCE; replacement capex is already deferred (demand-driven), but the carrying cost remains.'] });
+              }
+              if (fuelShareB > 25 && Math.abs(effB - effA) > 0.01) options.push({ title: 'Manage diesel-price exposure (pass-through or hedge)', btn: 'fuel pass-through', apply: d => { d.rates.fuelByOwner = true; d.rates.fuelIndex = null; for (const p of d.pits) p.fuelByOwner = true; }, pros: ['A fuel price-adjustment / pass-through clause removes most diesel risk and protects margin and cash.', 'Hedging gives budget certainty over the contract horizon.'], cons: ['Client may resist a pass-through or trade it for a lower base rate.', 'Hedging carries premium, margin-call and basis risk; reimbursement indexation can lag pump prices.'] });
+              if (hB.capped) options.push({ title: 'Pursue RKAB quota uplift / additional pit access', btn: 'lift quota', apply: d => { d.quotaPct = null; d.productionTarget = null; }, pros: ['Converts idle capacity into volume and revenue; improves fixed-cost absorption.', 'Defers any fleet-disposal decision by using the equipment you already own.'], cons: ['Regulatory approval is uncertain and can be slow.', 'May require capex (haul roads, additional support gear) and environmental / permitting work.'] });
+              if (marginPctB < 10) options.push({ title: 'Re-open commercial terms (rate / BCM or volume)', btn: '+10% rate', apply: d => { const f = 1.1; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); }, pros: ['A higher rate/BCM lifts margin directly; more volume dilutes fixed overhead and uses idle capacity.'], cons: ['Commercial pushback and relationship risk; volume needs quota headroom and possibly capex; tender / competitive exposure.'] });
+              if (Math.abs((b.pm + b.repair) - (a.pm + a.repair)) > 0.03 * a.cost) options.push({ title: 'Tighten maintenance strategy', pros: ['Reviewing PM intervals and component lives on the worst-variance units (see equipment table) can cut the R&M swing.', 'Better PA scheduling lifts availability without buying iron.'], cons: ['Under-maintaining to save cost raises breakdown and unplanned-downtime risk; needs reliable component-life data.'] });
+              if (!options.length) options.push({ title: 'No structural action indicated', pros: ['Variances are immaterial — the two scenarios are economically similar.'], cons: ['Continue to monitor the drivers above for drift.'] });
+              const Col = ({ title, items, color }) => <div style={{ flex: '1 1 300px', minWidth: 260 }}><div className="subh" style={{ color, marginTop: 0 }}>{title}</div><ul style={{ margin: 0, paddingLeft: 18 }}>{items.map((t, i) => <li key={i} style={{ marginBottom: 6, lineHeight: 1.4 }}>{t}</li>)}</ul></div>;
+              const DivestPlanner = () => { let tProc = 0, tNbv = 0, tLoss = 0, tGain = 0, nSel = 0; divCand.forEach((c, idx) => { if (divEffSell(c.u.id, idx)) { const r = Math.max(0, divResale(c)); tProc += r; tNbv += c.nbv; if (r < c.nbv) tLoss += c.nbv - r; else tGain += r - c.nbv; nSel++; } }); const netPnl = tGain - tLoss; const k = x => '$' + (Math.abs(x) >= 1e6 ? (x / 1e6).toFixed(2) + 'M' : Math.round(x / 1000) + 'k');
+                return <div style={{ marginTop: 10, borderTop: '1px solid #332c22', paddingTop: 10 }}>
+                  <div className="note" style={{ marginTop: 0 }}>Units are proposed <b>lowest net book value first</b> (the most-depreciated, cheapest-to-write-off iron). Resale figures are <b>web-grounded</b> (recent used-market listings, scaled by remaining life) and <b>editable</b> — adjust to your own valuation. Tick the units to sell; the model books the <b>proceeds as a cash inflow</b> and any <b>shortfall vs book value as an impairment in the P&amp;L</b> (non-cash, so it does not hit EBITDA), and removes the units from every future year.</div>
+                  <div className="scrollx"><table className="tbl" style={{ minWidth: 560 }}>
+                    <thead><tr><th style={{ width: 34, textAlign: 'center' }}>Sell</th><th>Unit</th><th>Model</th><th className="r">Book value</th><th className="r">Est. resale</th><th className="r">Gain / (loss)</th></tr></thead>
+                    <tbody>{divCand.map((c, idx) => { const sell = divEffSell(c.u.id, idx); const r = Math.max(0, divResale(c)); const gl = r - c.nbv; return <tr key={c.u.id} style={sell ? { background: '#f5b21a14' } : {}}>
+                      <td style={{ textAlign: 'center' }}><input type="checkbox" checked={sell} onChange={e => setDivestSell(s => ({ ...s, [c.u.id]: e.target.checked }))} /></td>
+                      <td>{c.u.assetNo || c.u.id}</td><td className="mut">{c.model}</td>
+                      <td className="r">{k(c.nbv)}</td>
+                      <td className="r"><Num value={r} onChange={v => setDivestResale(s => ({ ...s, [c.u.id]: v }))} w={88} /></td>
+                      <td className="r" style={{ color: gl >= 0 ? '#7fb069' : '#e0584a' }}>{gl >= 0 ? '+' : '\u2212'}{k(Math.abs(gl))}</td>
+                    </tr>; })}</tbody>
+                  </table></div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginTop: 8, alignItems: 'center' }}>
+                    <div className="note" style={{ margin: 0, flex: '1 1 320px' }}><b>{nSel}</b> unit{nSel === 1 ? '' : 's'} selected · cash proceeds <b style={{ color: '#7fb069' }}>{k(tProc)}</b> · book value {k(tNbv)} · {tLoss > 0 ? <>impairment / loss (P&amp;L) <b style={{ color: '#e0584a' }}>{k(tLoss)}</b></> : 'no impairment'}{tGain > 0 ? <> · gain on disposal <b style={{ color: '#7fb069' }}>{k(tGain)}</b></> : ''} · net P&amp;L impact <b style={{ color: netPnl >= 0 ? '#7fb069' : '#e0584a' }}>{netPnl >= 0 ? '+' : '\u2212'}{k(Math.abs(netPnl))}</b></div>
+                    <button className="sbtn" disabled={!nSel} onClick={applyDivest} style={nSel ? { borderColor: '#7fb069', color: '#7fb069' } : {}}>Apply as scenario ↳ compare</button>
+                  </div>
+                </div>; };
+              const OptCard = ({ o }) => <div style={{ border: '1px solid #332c22', borderRadius: 6, padding: '10px 12px', marginBottom: 10 }}><div style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><span className="b">{o.title}</span>{o.planner ? <button className="sbtn" onClick={() => setDivestOpen(v => !v)} style={divestOpen ? { borderColor: '#f5b21a', color: '#f5b21a' } : {}}>{divestOpen ? '▾ Hide divest planner' : '▸ Choose units to sell…'}</button> : o.apply && <button className="sbtn" onClick={() => addOptionScenario(o.btn, o.apply)}>+ Add as scenario ↳ compare</button>}</div><div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}><div style={{ flex: '1 1 260px', minWidth: 240 }}><div style={{ color: '#7fb069', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>PROS</div><ul style={{ margin: 0, paddingLeft: 16 }}>{o.pros.map((p, i) => <li key={i} style={{ marginBottom: 3, lineHeight: 1.4 }}>{p}</li>)}</ul></div><div style={{ flex: '1 1 260px', minWidth: 240 }}><div style={{ color: '#e0584a', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>CONS</div><ul style={{ margin: 0, paddingLeft: 16 }}>{o.cons.map((p, i) => <li key={i} style={{ marginBottom: 3, lineHeight: 1.4 }}>{p}</li>)}</ul></div></div>{o.planner && divestOpen && <DivestPlanner />}</div>;
+              // context for the in-artifact insight chat — the actual figures behind this comparison
+              const _nf = x => (isFinite(x) ? Math.round(x).toLocaleString('en-US') : '—');
+              const chatCtx = ['Baseline = "' + A.name + '"; Compare = "' + B.name + '". All figures USD.', '',
+                'EXECUTIVE SUMMARY:', ...exec.map(e => '• ' + e), '',
+                'KEY RISKS:', ...risks.map(r => '• ' + r), '',
+                'HEADLINE METRICS (baseline → compare):',
+                '• Revenue: $' + _nf(a.revenue) + ' → $' + _nf(b.revenue),
+                '• Total cost: $' + _nf(a.cost) + ' → $' + _nf(b.cost),
+                '• Operating margin: $' + _nf(a.margin) + ' → $' + _nf(b.margin) + ' (' + marginPctB.toFixed(1) + '% of revenue)',
+                '• Production: ' + _nf(a.bcm) + ' → ' + _nf(b.bcm) + ' BCM; realised $/BCM ' + rpbA.toFixed(2) + ' → ' + rpbB.toFixed(2),
+                '• Cost split — fuel $' + _nf(a.fuel) + '→$' + _nf(b.fuel) + ', R&M $' + _nf(a.pm + a.repair) + '→$' + _nf(b.pm + b.repair) + ', owning $' + _nf(a.owning) + '→$' + _nf(b.owning) + ', manpower $' + _nf(a.manpower) + '→$' + _nf(b.manpower) + ', overhead $' + _nf(a.other) + '→$' + _nf(b.other),
+                '• Availability PA ' + paA.toFixed(1) + '%→' + paB.toFixed(1) + '%, UA ' + uaA.toFixed(1) + '%→' + uaB.toFixed(1) + '%',
+                '• Truck productivity ' + Math.round(hA.pTruck || 0) + '→' + Math.round(hB.pTruck || 0) + ' BCM/hr, haul distance ' + (hA.dist || 0).toFixed(2) + '→' + (hB.dist || 0).toFixed(2) + ' km, ~' + Math.round(hB.trucksExcess || 0) + ' surplus trucks / ' + Math.round(hB.loadersExcess || 0) + ' surplus excavators',
+                ...(mA && mB ? ['• Cumulative ' + mB.nYears + 'yr free cash flow: $' + _nf(endc(mA)) + ' → $' + _nf(endc(mB))] : []),
+                '', 'FULL VARIANCE LEDGER:', ...material.map(m => '• ' + m)].join('\n');
+              return <Panel title={(L ? 'Ringkasan eksekutif — ' : 'Executive summary — ') + B.name + ' vs ' + A.name} action={<button className="sbtn" onClick={() => setExecLang(x => x === 'en' ? 'id' : 'en')}>{execLang === 'en' ? '🌐 Bahasa Indonesia' : '🌐 English'}</button>}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24 }}>
+                  <Col title={tr('Executive summary', 'Ringkasan eksekutif')} items={exec} color="#7fb0c0" />
+                  <Col title={tr('Key risks', 'Risiko utama')} items={risks} color="#e0584a" />
+                </div>
+                <button className="sbtn" style={{ marginTop: 6 }} onClick={() => setShowLedger(s => !s)}>{showLedger ? (L ? '▾ Sembunyikan' : '▾ Hide') : (L ? '▸ Tampilkan' : '▸ Show')} {tr('full variance ledger', 'rincian varians lengkap')} ({material.length})</button>
+                {showLedger && <div style={{ marginTop: 10, borderTop: '1px solid #332c22', paddingTop: 10 }}>
+                  <div className="subh" style={{ marginTop: 0 }}>Full variance ledger — every variable</div>
+                  <ul style={{ margin: 0, paddingLeft: 18, columns: 2, columnGap: 28 }}>{material.map((t, i) => <li key={i} style={{ marginBottom: 4, lineHeight: 1.35, breakInside: 'avoid' }}>{t}</li>)}</ul>
+                  {flatLine && <div className="note" style={{ marginTop: 8 }}>{flatLine}</div>}
+                </div>}
+                <div className="subh" style={{ color: '#f5b21a' }}>Management options — pros &amp; cons</div>
+                {options.map((o, i) => <OptCard key={i} o={o} />)}
+                <div className="note">The executive summary keeps the headline movers; expand the ledger to see <b>every</b> driver, cost bucket, UA component, cycle leg and cash-flow line. Options are trade-offs for management to weigh — not financial advice. The <b>Sell / divest</b> option opens an interactive planner: it proposes the lowest-book-value units, shows a web-grounded (editable) resale estimate per unit, and on <b>Apply</b> clones <i>{B.name}</i> with those units sold — booking the <b>proceeds as a cash inflow</b> and any <b>shortfall vs net book value as a P&amp;L impairment</b> (non-cash, excluded from EBITDA), and removing the units from every future year. It ignores any bank-collateral / covenant constraints, which remain a management judgement.</div>
+                <InsightChat key={A.id + '|' + B.id} context={chatCtx} />
+              </Panel>;
+            })()}
             {scenarios.length < 2 && <div className="warn">Only one scenario saved. Use <b>+ New</b> or <b>Duplicate</b> in the Scenario bar up top to add more, then compare them here.</div>}
             {(() => {
               const A = cmpA, B = cmpB, withId = cmpWithId;
@@ -1793,7 +2228,7 @@ export default function App() {
                 const d = b - a, base = Math.abs(a) > 1e-9 ? d / Math.abs(a) * 100 : 0;
                 const good = dir === 0 ? null : (d * dir > 1e-9 ? true : (d * dir < -1e-9 ? false : null));
                 const col = good == null ? '#968b78' : (good ? '#7fb069' : '#e0584a');
-                return <><td className="r">{fmt(a)}</td><td className="r b">{fmt(b)}</td><td className="r" style={{ color: col }}>{d >= 0 ? '+' : '−'}{fmt(Math.abs(d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(a) > 1e-9 ? (base >= 0 ? '+' : '−') + Math.abs(base).toFixed(dp ?? 1) + '%' : '—'}</td></>;
+                return <><td className="r">{fmt(a)}</td><td className="r b">{fmt(b)}</td><td className="r" style={{ color: col }}>{d >= 0 ? '+' : '\u2212'}{fmt(Math.abs(d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(a) > 1e-9 ? (base >= 0 ? '+' : '\u2212') + Math.abs(base).toFixed(dp ?? 1) + '%' : '—'}</td></>;
               };
               const fInt = x => num(Math.round(x)), fPct = x => x.toFixed(1) + '%', fBcmHr = x => num(Math.round(x)), fBcm = x => (x / 1e6).toFixed(2) + 'M', fUsd2 = x => '$' + x.toFixed(2), fUsd3 = x => '$' + x.toFixed(3), fML = x => (x / 1e6).toFixed(1), fM = x => usdM(x);
               const driverRows = [
@@ -1839,10 +2274,6 @@ export default function App() {
                 .sort((x, y) => Math.abs(y.d) - Math.abs(x.d));
               const eqTot = eqRows.reduce((s, r) => ({ a: s.a + r.a, b: s.b + r.b }), { a: 0, b: 0 });
               return <>
-                <div className="rowtop">
-                  <div className="filter">BASELINE <Sel value={compareBase} onChange={setCompareBase} options={scenarios.map(s => ({ v: s.id, l: s.name }))} /></div>
-                  <div className="filter">COMPARE <Sel value={withId} onChange={setCompareWith} options={scenarios.filter(s => s.id !== compareBase).map(s => ({ v: s.id, l: s.name }))} /></div>
-                </div>
                 <Panel title={'Operational & driver variance — ' + B.name + ' vs ' + A.name}>
                   <div className="scrollx">
                     <table className="tbl" style={{ minWidth: 560 }}>
@@ -1856,15 +2287,20 @@ export default function App() {
                 </Panel>
                 {(() => {
                   const avA = A.res.availYr, avB = B.res.availYr; const availA = avA.ready + avA.standby, availB = avB.ready + avB.standby;
-                  const fMin = x => x.toFixed(2) + ''; const pp = (a, b) => { const d = b - a; return { d, txt: (d >= 0 ? '+' : '−') + Math.abs(d).toFixed(1) }; };
+                  const fMin = x => x.toFixed(2) + ''; const pp = (a, b) => { const d = b - a; return { d, txt: (d >= 0 ? '+' : '\u2212') + Math.abs(d).toFixed(1) }; };
                   // UA decomposition: standby causes as % of available time (each is a drag on UA; UA = 100% - sum of these)
                   const uaRows = [
-                    ['Rain & slippery', A.totals.sbRain, B.totals.sbRain],
-                    ['Fog', A.totals.sbFog, B.totals.sbFog],
-                    ['Calendar stoppages (holiday / fasting / client)', A.totals.sbCal, B.totals.sbCal],
-                    ['Operational delays (shift change, blasting, refuel…)', A.totals.sbDelay, B.totals.sbDelay],
-                    ['Deployment surplus (idle trucks / capped excavators)', A.totals.sbSurplus, B.totals.sbSurplus],
+                    ['Rain & slippery', A.totals.sbRain, B.totals.sbRain, 'rain'],
+                    ['Fog', A.totals.sbFog, B.totals.sbFog, 'fog'],
+                    ['Calendar stoppages (holiday / fasting / client)', A.totals.sbCal, B.totals.sbCal, 'cal'],
+                    ['Operational delays (rest, prayer, blasting, refuel, setup…)', A.totals.sbDelay, B.totals.sbDelay, 'delay'],
+                    ['Deployment surplus (idle trucks / capped excavators)', A.totals.sbSurplus, B.totals.sbSurplus, 'surplus'],
                   ];
+                  // break the operational-delays bucket into the specific named delays (split total sbDelay by each delay's share of planned standby hours, year-scoped)
+                  const DLBL = { meal: 'Rest / meal breaks', fridayPray: 'Friday-prayer time', dailyPray: 'Daily-prayer breaks', refueling: 'Refuelling stops', safety: 'Safety / toolbox meetings', blasting: 'Blasting stops', shiftChange: 'Shift-change time', prepareFront: 'Loading-area (front) setup', prepareDisposal: 'Dump-area (disposal) setup', gangguan: 'Operational disturbances', addedStandby: 'Extra standby (scenario lever)' };
+                  const dH = data => { const o = {}; const u = data.util || {}; const yr = data.year; for (const pid in u) { const sh = u[pid][yr] || u[pid][Object.keys(u[pid])[0]]; if (!sh || !sh.delays) continue; for (let m = 0; m < 12; m++) { const cd = new Date(+(yr || 2026), m + 1, 0).getDate(); const shifts = (sh.shiftsPerDay || 0) * cd, wks = cd / 7; for (const k in sh.delays) { const d = sh.delays[k]; if (!d) continue; o[k] = (o[k] || 0) + (d.per === 'week' ? wks : shifts) * (d.times || 1) * (d.min || 0) / 60; } } } return o; };
+                  const dhA = dH(A.data), dhB = dH(B.data); const denA = Object.values(dhA).reduce((s, v) => s + v, 0) || 1, denB = Object.values(dhB).reduce((s, v) => s + v, 0) || 1;
+                  const delayKeyRows = [...new Set([...Object.keys(dhA), ...Object.keys(dhB)])].map(k => ({ k, ha: A.totals.sbDelay * (dhA[k] || 0) / denA, hb: B.totals.sbDelay * (dhB[k] || 0) / denB })).filter(r => r.ha > 1 || r.hb > 1).sort((x, y) => Math.abs(y.hb - y.ha) - Math.abs(x.hb - x.ha));
                   const hA = A.totals.haul || {}, hB = B.totals.haul || {}, spA = hA.spot || {}, spB = hB.spot || {};
                   const cycRows = [
                     ['Spot at loader', spA.spotLoad || 0, spB.spotLoad || 0],
@@ -1880,23 +2316,23 @@ export default function App() {
                           <thead><tr><th>Component (share of available time)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Δ (pp)</th><th className="r">Δ (hrs)</th></tr></thead>
                           <tbody>
                             <tr className="totrow"><td className="b">Use of availability (UA)</td><td className="r b">{avA.ua.toFixed(1)}%</td><td className="r b">{avB.ua.toFixed(1)}%</td>{(() => { const p = pp(avA.ua, avB.ua); return <><td className="r b" style={{ color: p.d >= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td /></>; })()}</tr>
-                            {uaRows.map(([label, sa, sb], i) => { const pa = availA > 0 ? sa / availA * 100 : 0, pb = availB > 0 ? sb / availB * 100 : 0; const p = pp(pa, pb); return <tr key={i}><td className="mut" style={{ paddingLeft: 18 }}>− {label}</td><td className="r">{pa.toFixed(1)}%</td><td className="r b">{pb.toFixed(1)}%</td><td className="r" style={{ color: p.d <= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td className="r mut" style={{ fontSize: 11 }}>{(sb - sa) >= 0 ? '+' : '−'}{num(Math.round(Math.abs(sb - sa)))}</td></tr>; })}
+                            {uaRows.map(([label, sa, sb, rowKey], i) => { const pa = availA > 0 ? sa / availA * 100 : 0, pb = availB > 0 ? sb / availB * 100 : 0; const p = pp(pa, pb); const parent = <tr key={i}><td className="mut" style={{ paddingLeft: 18 }}>− {label}</td><td className="r">{pa.toFixed(1)}%</td><td className="r b">{pb.toFixed(1)}%</td><td className="r" style={{ color: p.d <= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td className="r mut" style={{ fontSize: 11 }}>{(sb - sa) >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(sb - sa)))}</td></tr>; if (rowKey !== 'delay' || !delayKeyRows.length) return parent; const subs = delayKeyRows.map((r, j) => { const spa = availA > 0 ? r.ha / availA * 100 : 0, spb = availB > 0 ? r.hb / availB * 100 : 0; const sp = pp(spa, spb); return <tr key={'dly' + j}><td style={{ paddingLeft: 36, fontSize: 11, color: '#9a8' }}>· {DLBL[r.k] || r.k}</td><td className="r mut" style={{ fontSize: 11 }}>{spa.toFixed(1)}%</td><td className="r" style={{ fontSize: 11 }}>{spb.toFixed(1)}%</td><td className="r" style={{ color: sp.d <= 0 ? '#7fb069' : '#e0584a', fontSize: 11 }}>{sp.txt}</td><td className="r mut" style={{ fontSize: 11 }}>{(r.hb - r.ha) >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(r.hb - r.ha)))}</td></tr>; }); return [parent, ...subs]; })}
                           </tbody>
                         </table>
                       </div>
-                      <div className="note">UA = operating ÷ available, so every standby cause below is a <b>drag</b> on UA and the five shares plus UA sum to 100% of available time. Read the Δ (pp) column to see <i>what moved</i>: a higher rain share points to weather; a higher operational-delays share points to ground conditions, shift patterns or dispatch; a higher deployment-surplus share means more trucks/excavators stood idle because the haul or production target needed fewer of them (not a weather effect). For UA a positive Δ is good (green); for each standby cause a smaller share is good.</div>
+                      <div className="note">UA = operating ÷ available, so every standby cause below is a <b>drag</b> on UA and the five shares plus UA sum to 100% of available time. <b>Operational delays are broken out by specific cause</b> (rest, prayer, blasting, refuel, setup, extra scenario standby…), each split from the bucket by its share of planned standby hours — so you can see exactly which delay moved (e.g. higher rest time or an added-standby lever), not just the aggregate. Read the Δ (pp) column to see what moved; for UA a positive Δ is good (green), and for each standby cause a smaller share is good.</div>
                     </Panel>
                     <Panel title={'Productivity variance decomposition — ' + B.name + ' vs ' + A.name}>
                       <div className="scrollx">
                         <table className="tbl" style={{ minWidth: 560 }}>
                           <thead><tr><th>Truck cycle (min)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Δ</th></tr></thead>
                           <tbody>
-                            {cycRows.map(([label, ca, cb], i) => { const d = cb - ca; return <tr key={i}><td className="mut">{label}</td><td className="r">{fMin(ca)}</td><td className="r b">{fMin(cb)}</td><td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{fMin(Math.abs(d))}</td></tr>; })}
-                            <tr className="totrow"><td className="b">Total cycle time</td><td className="r b">{fMin(hA.cycleMin || 0)}</td><td className="r b">{fMin(hB.cycleMin || 0)}</td>{(() => { const d = (hB.cycleMin || 0) - (hA.cycleMin || 0); return <td className="r b" style={{ color: d < 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{fMin(Math.abs(d))}</td>; })()}</tr>
-                            <tr className="totrow"><td className="b">Truck productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.pTruck || 0))}</td><td className="r b">{num(Math.round(hB.pTruck || 0))}</td>{(() => { const d = (hB.pTruck || 0) - (hA.pTruck || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
-                            <tr><td className="mut">Haul distance (km)</td><td className="r">{(hA.dist || 0).toFixed(2)}</td><td className="r b">{(hB.dist || 0).toFixed(2)}</td>{(() => { const d = (hB.dist || 0) - (hA.dist || 0); return <td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(2)}</td>; })()}</tr>
-                            <tr><td className="mut">Payload (BCM/load)</td><td className="r">{(hA.payload || 0).toFixed(1)}</td><td className="r b">{(hB.payload || 0).toFixed(1)}</td>{(() => { const d = (hB.payload || 0) - (hA.payload || 0); return <td className="r" style={{ color: Math.abs(d) < 0.05 ? '#968b78' : (d > 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(1)}</td>; })()}</tr>
-                            <tr className="totrow"><td className="b">Excavator productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.loaderProd || 0))}</td><td className="r b">{num(Math.round(hB.loaderProd || 0))}</td>{(() => { const d = (hB.loaderProd || 0) - (hA.loaderProd || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
+                            {cycRows.map(([label, ca, cb], i) => { const d = cb - ca; return <tr key={i}><td className="mut">{label}</td><td className="r">{fMin(ca)}</td><td className="r b">{fMin(cb)}</td><td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{fMin(Math.abs(d))}</td></tr>; })}
+                            <tr className="totrow"><td className="b">Total cycle time</td><td className="r b">{fMin(hA.cycleMin || 0)}</td><td className="r b">{fMin(hB.cycleMin || 0)}</td>{(() => { const d = (hB.cycleMin || 0) - (hA.cycleMin || 0); return <td className="r b" style={{ color: d < 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{fMin(Math.abs(d))}</td>; })()}</tr>
+                            <tr className="totrow"><td className="b">Truck productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.pTruck || 0))}</td><td className="r b">{num(Math.round(hB.pTruck || 0))}</td>{(() => { const d = (hB.pTruck || 0) - (hA.pTruck || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
+                            <tr><td className="mut">Haul distance (km)</td><td className="r">{(hA.dist || 0).toFixed(2)}</td><td className="r b">{(hB.dist || 0).toFixed(2)}</td>{(() => { const d = (hB.dist || 0) - (hA.dist || 0); return <td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{Math.abs(d).toFixed(2)}</td>; })()}</tr>
+                            <tr><td className="mut">Payload (BCM/load)</td><td className="r">{(hA.payload || 0).toFixed(1)}</td><td className="r b">{(hB.payload || 0).toFixed(1)}</td>{(() => { const d = (hB.payload || 0) - (hA.payload || 0); return <td className="r" style={{ color: Math.abs(d) < 0.05 ? '#968b78' : (d > 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{Math.abs(d).toFixed(1)}</td>; })()}</tr>
+                            <tr className="totrow"><td className="b">Excavator productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.loaderProd || 0))}</td><td className="r b">{num(Math.round(hB.loaderProd || 0))}</td>{(() => { const d = (hB.loaderProd || 0) - (hA.loaderProd || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
                           </tbody>
                         </table>
                       </div>
@@ -1930,7 +2366,7 @@ export default function App() {
                     ['Cumulative FCF (end)', endCum(mA), endCum(mB), fM, 1],
                   ];
                   const yrsA = mA.years, yrsB = mB.years, n = Math.max(yrsA.length, yrsB.length);
-                  return <Panel title={'Cash-flow comparison (' + mA.baseYear + '–' + (mA.baseYear + mA.nYears - 1) + ') — ' + B.name + ' vs ' + A.name}>
+                  return <Panel title={'Cash-flow comparison (' + mA.baseYear + '\u2013' + (mA.baseYear + mA.nYears - 1) + ') — ' + B.name + ' vs ' + A.name}>
                     <div className="scrollx">
                       <table className="tbl" style={{ minWidth: 560 }}>
                         <thead><tr><th>Cash flow ({mA.nYears}-yr)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Variance</th><th className="r">%</th></tr></thead>
@@ -1945,7 +2381,7 @@ export default function App() {
                         <tbody>
                           <tr><td className="mut">{A.name}</td>{Array.from({ length: n }, (_, i) => <td key={i} className="r mut">{yrsA[i] ? fM(yrsA[i].fcf) : '—'}</td>)}</tr>
                           <tr><td className="b">{B.name}</td>{Array.from({ length: n }, (_, i) => <td key={i} className="r b">{yrsB[i] ? fM(yrsB[i].fcf) : '—'}</td>)}</tr>
-                          <tr><td className="mut">Δ</td>{Array.from({ length: n }, (_, i) => { const d = (yrsB[i] ? yrsB[i].fcf : 0) - (yrsA[i] ? yrsA[i].fcf : 0); return <td key={i} className="r" style={{ color: d >= 0 ? '#7fb069' : '#e0584a', fontSize: 11 }}>{d >= 0 ? '+' : '−'}{fM(Math.abs(d))}</td>; })}</tr>
+                          <tr><td className="mut">Δ</td>{Array.from({ length: n }, (_, i) => { const d = (yrsB[i] ? yrsB[i].fcf : 0) - (yrsA[i] ? yrsA[i].fcf : 0); return <td key={i} className="r" style={{ color: d >= 0 ? '#7fb069' : '#e0584a', fontSize: 11 }}>{d >= 0 ? '+' : '\u2212'}{fM(Math.abs(d))}</td>; })}</tr>
                         </tbody>
                       </table>
                     </div>
@@ -1958,9 +2394,9 @@ export default function App() {
                       <table className="tbl" style={{ minWidth: 520 }}>
                         <thead><tr><th>Asset</th><th>Model</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Variance</th><th className="r">%</th></tr></thead>
                         <tbody>
-                          {eqRows.map((r, i) => { const dp = Math.abs(r.a) > 1e-9 ? r.d / Math.abs(r.a) * 100 : 0; const col = eqIsPct ? (r.d > 0 ? '#7fb069' : '#e0584a') : (r.d < 0 ? '#7fb069' : '#e0584a'); return <tr key={i}><td>{r.asset}</td><td className="mut">{r.model}</td><td className="r">{eqFmt(r.a)}</td><td className="r b">{eqFmt(r.b)}</td><td className="r" style={{ color: col }}>{r.d >= 0 ? '+' : '−'}{eqFmt(Math.abs(r.d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(r.a) > 1e-9 ? (dp >= 0 ? '+' : '−') + Math.abs(dp).toFixed(0) + '%' : '—'}</td></tr>; })}
+                          {eqRows.map((r, i) => { const dp = Math.abs(r.a) > 1e-9 ? r.d / Math.abs(r.a) * 100 : 0; const col = eqIsPct ? (r.d > 0 ? '#7fb069' : '#e0584a') : (r.d < 0 ? '#7fb069' : '#e0584a'); return <tr key={i}><td>{r.asset}</td><td className="mut">{r.model}</td><td className="r">{eqFmt(r.a)}</td><td className="r b">{eqFmt(r.b)}</td><td className="r" style={{ color: col }}>{r.d >= 0 ? '+' : '\u2212'}{eqFmt(Math.abs(r.d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(r.a) > 1e-9 ? (dp >= 0 ? '+' : '\u2212') + Math.abs(dp).toFixed(0) + '%' : '—'}</td></tr>; })}
                         </tbody>
-                        {!eqIsPct && <tfoot><tr className="totrow"><td className="b">Total ({eqRows.length})</td><td /><td className="r b">{eqFmt(eqTot.a)}</td><td className="r b">{eqFmt(eqTot.b)}</td><td className="r b" style={{ color: (eqTot.b - eqTot.a) < 0 ? '#7fb069' : '#e0584a' }}>{(eqTot.b - eqTot.a) >= 0 ? '+' : '−'}{eqFmt(Math.abs(eqTot.b - eqTot.a))}</td><td /></tr></tfoot>}
+                        {!eqIsPct && <tfoot><tr className="totrow"><td className="b">Total ({eqRows.length})</td><td /><td className="r b">{eqFmt(eqTot.a)}</td><td className="r b">{eqFmt(eqTot.b)}</td><td className="r b" style={{ color: (eqTot.b - eqTot.a) < 0 ? '#7fb069' : '#e0584a' }}>{(eqTot.b - eqTot.a) >= 0 ? '+' : '\u2212'}{eqFmt(Math.abs(eqTot.b - eqTot.a))}</td><td /></tr></tfoot>}
                       </table>
                     </div>
                     <div className="note">Units sorted by largest absolute change, matched by asset ID across the two scenarios. For cost/fuel/R&M/owning, green = lower in the comparison; for BCM/SMU/PA, green = higher. Use the class filter to focus on production gear. {eqVarMetric === 'pa' ? 'PA is in percentage points.' : 'The footer totals reconcile to the fleet bucket above.'}</div>
@@ -2030,128 +2466,6 @@ export default function App() {
               </Panel>
             </div>
             <div className="note">Comparison runs the full model for each scenario (cached per scenario, so only edited ones recompute). With many scenarios the first open of this tab may take a moment.</div>
-            {(() => {
-              const A = cmpA, B = cmpB; if (!A || !B || A.id === B.id) return <Panel title="Key insights, risks & recommendations"><div className="note">Select two <b>different</b> scenarios (Baseline and Compare, above) to generate commentary on the variance between them.</div></Panel>;
-              const a = A.totals, b = B.totals; const mA = compareMulti[A.id], mB = compareMulti[B.id];
-              const dM = b.margin - a.margin, dMpct = Math.abs(a.margin) > 1 ? dM / Math.abs(a.margin) * 100 : 0;
-              const marginPctA = a.revenue > 0 ? a.margin / a.revenue * 100 : 0, marginPctB = b.revenue > 0 ? b.margin / b.revenue * 100 : 0;
-              const effA = a.fuelLitres > 0 ? a.fuel / a.fuelLitres : 0, effB = b.fuelLitres > 0 ? b.fuel / b.fuelLitres : 0;
-              const rpbA = a.bcm > 0 ? a.revenue / a.bcm : 0, rpbB = b.bcm > 0 ? b.revenue / b.bcm : 0;
-              const paA = A.res.availYr.pa, paB = B.res.availYr.pa, uaA = A.res.availYr.ua, uaB = B.res.availYr.ua, euA = A.res.availYr.eu, euB = B.res.availYr.eu;
-              const avlA = A.res.availYr.ready + A.res.availYr.standby, avlB = B.res.availYr.ready + B.res.availYr.standby;
-              const hA = a.haul || {}, hB = b.haul || {}, spA = hA.spot || {}, spB = hB.spot || {};
-              const fuelShareB = b.cost > 0 ? b.fuel / b.cost * 100 : 0;
-              const sg = (v, f) => (v >= 0 ? '+' : '−') + f(Math.abs(v));
-              const fM2 = x => usdM(x), fP = x => x.toFixed(1) + '%', fU2 = x => '$' + x.toFixed(2), fU3 = x => '$' + x.toFixed(3), fMLx = x => (x / 1e6).toFixed(1) + ' ML', fBC = x => (x / 1e6).toFixed(2) + 'M BCM', fMinx = x => x.toFixed(2) + ' min', fNx = x => num(Math.round(x)), fKm = x => x.toFixed(2) + ' km';
-              const smy = (m, k) => m.years.reduce((s, y) => s + (y[k] || 0), 0), endc = m => m.years.length ? m.years[m.years.length - 1].cumFCF : 0;
-              // comprehensive variable ledger — every driver, cost bucket, UA component, cycle leg and cash-flow line (charted or not)
-              const ledger = [
-                ['Equipment units (total)', Object.keys(A.res.byUnitMonth).length, Object.keys(B.res.byUnitMonth).length, fNx, 'num'],
-                ['Excavators / loaders', hA.nLoaders || 0, hB.nLoaders || 0, fNx, 'num'],
-                ['Haul trucks', hA.nTrucks || 0, hB.nTrucks || 0, fNx, 'num'],
-                ['Physical availability (PA)', paA, paB, fP, 'pct'], ['Use of availability (UA)', uaA, uaB, fP, 'pct'], ['Effective utilization (EU)', euA, euB, fP, 'pct'],
-                ['UA drag · rain & slippery', A.totals.sbRain / avlA * 100, B.totals.sbRain / avlB * 100, fP, 'pct'],
-                ['UA drag · fog', A.totals.sbFog / avlA * 100, B.totals.sbFog / avlB * 100, fP, 'pct'],
-                ['UA drag · calendar stoppages', A.totals.sbCal / avlA * 100, B.totals.sbCal / avlB * 100, fP, 'pct'],
-                ['UA drag · operational delays', A.totals.sbDelay / avlA * 100, B.totals.sbDelay / avlB * 100, fP, 'pct'],
-                ['UA drag · deployment surplus', A.totals.sbSurplus / avlA * 100, B.totals.sbSurplus / avlB * 100, fP, 'pct'],
-                ['Excavator productivity', hA.loaderProd || 0, hB.loaderProd || 0, x => fNx(x) + ' BCM/hr', 'num'],
-                ['Truck productivity', hA.pTruck || 0, hB.pTruck || 0, x => fNx(x) + ' BCM/hr', 'num'],
-                ['Truck cycle · loading', hA.loadMin || 0, hB.loadMin || 0, fMinx, 'cyc'],
-                ['Truck cycle · haul loaded', hA.travLoaded || 0, hB.travLoaded || 0, fMinx, 'cyc'],
-                ['Truck cycle · haul empty', hA.travEmpty || 0, hB.travEmpty || 0, fMinx, 'cyc'],
-                ['Truck cycle · total', hA.cycleMin || 0, hB.cycleMin || 0, fMinx, 'cyc'],
-                ['Haul distance', hA.dist || 0, hB.dist || 0, fKm, 'num'],
-                ['Payload', hA.payload || 0, hB.payload || 0, x => x.toFixed(1) + ' BCM', 'num'],
-                ['Total OB volume', a.bcm, b.bcm, fBC, 'big'],
-                ['Revenue / BCM', rpbA, rpbB, fU2, 'usd'],
-                ['Fuel consumption', a.fuelLitres, b.fuelLitres, fMLx, 'big'],
-                ['Fuel price (effective)', effA, effB, fU3, 'usd'],
-                ['Revenue', a.revenue, b.revenue, fM2, 'money'], ['Fuel cost', a.fuel, b.fuel, fM2, 'money'],
-                ['R&M cost', a.pm + a.repair, b.pm + b.repair, fM2, 'money'], ['Owning (deprec. + rental)', a.owning, b.owning, fM2, 'money'],
-                ['Manpower', a.manpower, b.manpower, fM2, 'money'], ['Overhead', a.other, b.other, fM2, 'money'],
-                ['Loss on disposal (impairment)', a.impair || 0, b.impair || 0, fM2, 'money'],
-                ['Total cost', a.cost, b.cost, fM2, 'money'], ['Gross profit', a.margin, b.margin, fM2, 'money'], ['Margin %', marginPctA, marginPctB, fP, 'pct'],
-              ];
-              if (mA && mB) { ledger.push(['EBITDA (Σ ' + mA.nYears + 'yr)', smy(mA, 'ebitda'), smy(mB, 'ebitda'), fM2, 'money'], ['Replacement capex (Σ)', smy(mA, 'replCapex'), smy(mB, 'replCapex'), fM2, 'money'], ['Growth capex (Σ)', smy(mA, 'growthCapex'), smy(mB, 'growthCapex'), fM2, 'money'], ['Salvage proceeds (Σ)', smy(mA, 'salvage'), smy(mB, 'salvage'), fM2, 'money'], ['Cumulative FCF (end)', endc(mA), endc(mB), fM2, 'money']); }
-              const material = [], flat = [];
-              for (const [label, va, vb, fmt, kind] of ledger) { const d = vb - va, dp = Math.abs(va) > 1e-9 ? d / Math.abs(va) * 100 : 0; const mat = kind === 'pct' ? Math.abs(d) >= 0.2 : (Math.abs(d) > 1e-6 && Math.abs(dp) >= 1); if (mat) material.push(`${label}: ${fmt(va)} → ${fmt(vb)} (${d >= 0 ? '+' : '−'}${fmt(Math.abs(d))}${kind === 'pct' ? ' pp' : (Math.abs(va) > 1e-9 ? ', ' + (dp >= 0 ? '+' : '−') + Math.abs(dp).toFixed(0) + '%' : '')})`); else flat.push(label); }
-              // executive summary — plain-English narrative (figures woven in, full ledger collapsible below)
-              const buckets = [['fuel', b.fuel - a.fuel], ['R&M', (b.pm + b.repair) - (a.pm + a.repair)], ['owning', b.owning - a.owning], ['manpower', b.manpower - a.manpower], ['overhead', b.other - a.other]];
-              const topB = buckets.slice().sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]))[0];
-              const effPI = (effB - effA) * a.fuelLitres, volI = (b.fuelLitres - a.fuelLitres) * effA;
-              const dRev = b.revenue - a.revenue, dCost = b.cost - a.cost, dPT = (hB.pTruck || 0) - (hA.pTruck || 0);
-              const aboutM = x => 'about ' + usdM(Math.abs(x)), magW = p => Math.abs(p) >= 15 ? 'materially' : Math.abs(p) >= 5 ? 'noticeably' : 'only modestly', marW = m => m < 8 ? 'a thin cushion that leaves little room for further shocks' : m < 15 ? 'a workable but unspectacular margin' : 'a comfortable margin';
-              const sbLabel = { rain: 'more wet-weather standby', delay: 'more operational delay and standby time', surp: 'more idle trucks standing by with no work', cal: 'more calendar stoppages (holidays, fasting, client stops)' };
-              const sbLabelDn = { rain: 'less wet-weather standby', delay: 'less operational delay and standby time', surp: 'fewer trucks left idle', cal: 'fewer calendar stoppages' };
-              const legLabel = { loading: 'loading takes longer', 'haul loaded': 'the loaded haul is longer', 'haul empty': 'the empty return run is longer', queue: 'trucks queue longer at the loader and dump', 'spot & dump': 'spotting and dumping take longer' };
-              const legLabelDn = { loading: 'loading is quicker', 'haul loaded': 'the loaded haul is shorter', 'haul empty': 'the empty return is shorter', queue: 'queuing is reduced', 'spot & dump': 'spotting and dumping are quicker' };
-              const exec = [];
-              exec.push(`Profitability ${dM < 0 ? 'weakens' : 'strengthens'} ${magW(dMpct)} in this scenario — gross profit ${dM < 0 ? 'falls' : 'rises'} ${aboutM(dM)}, around ${Math.abs(dMpct).toFixed(0)}% ${dM < 0 ? 'below' : 'above'} baseline, ${dM < 0 ? 'pulling' : 'lifting'} the operating margin to roughly ${marginPctB.toFixed(0)}%. That is ${marW(marginPctB)}.`);
-              if (Math.abs(dRev) > 0.008 * a.revenue) {
-                const volDom = Math.abs((b.bcm - a.bcm) * rpbA) >= Math.abs((rpbB - rpbA) * b.bcm);
-                let s = `The top line moves first: ${dRev < 0 ? 'weaker' : 'stronger'} output ${dRev < 0 ? 'pulls' : 'lifts'} revenue ${dRev < 0 ? 'down' : 'up'} ${aboutM(dRev)}, ${volDom ? `as the operation ${b.bcm < a.bcm ? 'shifts less overburden than baseline' : 'shifts more overburden than baseline'}` : `on a ${rpbB > rpbA ? 'firmer' : 'softer'} realised rate per cubic metre`}.`;
-                if ((dRev < 0) !== (dM < 0)) s += ` Margin nonetheless ${dM >= 0 ? 'holds — even edges up — because the lighter workload also trims variable maintenance and fuel cost (and the reimbursed fuel falls with it), so most of the revenue loss is absorbed rather than dropping to the bottom line' : 'still slips, as cost does not fall fast enough to keep pace'}.`;
-                else s += ` Cost ${dCost < 0 ? 'falls alongside it' : 'moves the same way'}, so the margin ${Math.abs(dM) < 0.1 * Math.abs(a.margin) ? 'barely changes' : (dM < 0 ? 'narrows' : 'widens')}.`;
-                exec.push(s);
-              } else if (Math.abs(dCost) > 0.01 * a.cost) {
-                exec.push(`With revenue broadly flat, this is a cost story. The largest single mover is ${topB[0]}, which ${topB[1] > 0 ? 'rises' : 'falls'} ${aboutM(topB[1])}${topB[0] === 'fuel' ? (Math.abs(effPI) >= Math.abs(volI) ? ' — and that is a diesel-price effect, not extra litres burned' : ' — driven by extra litres burned rather than price') : ''}.`);
-              }
-              if (Math.abs(b.bcm - a.bcm) > 0.01 * a.bcm && (Math.abs(uaB - uaA) > 0.3 || Math.abs(dPT) > 0.5 || Math.abs(paB - paA) > 0.3)) {
-                const bits = [];
-                if (Math.abs(uaB - uaA) > 0.3 && avlA > 0 && avlB > 0) { const cz = [['rain', A.totals.sbRain / avlA, B.totals.sbRain / avlB], ['delay', A.totals.sbDelay / avlA, B.totals.sbDelay / avlB], ['surp', A.totals.sbSurplus / avlA, B.totals.sbSurplus / avlB], ['cal', A.totals.sbCal / avlA, B.totals.sbCal / avlB]].map(c => [c[0], (c[2] - c[1])]).sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]))[0]; bits.push(`the fleet spends ${uaB < uaA ? 'more' : 'less'} of its available time standing by rather than working — ${(uaB < uaA ? sbLabel : sbLabelDn)[cz[0]]} is the main reason`); }
-                if (Math.abs(dPT) > 0.5) { const tl = [['loading', hA.loadMin || 0, hB.loadMin || 0], ['haul loaded', hA.travLoaded || 0, hB.travLoaded || 0], ['haul empty', hA.travEmpty || 0, hB.travEmpty || 0], ['queue', spA.queue || 0, spB.queue || 0], ['spot & dump', (spA.spotLoad || 0) + (spA.spotDump || 0) + (spA.dump || 0), (spB.spotLoad || 0) + (spB.spotDump || 0) + (spB.dump || 0)]].map(l => [l[0], l[2] - l[1]]).sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]))[0]; bits.push(`each truck shifts ${dPT < 0 ? 'less' : 'more'} per hour because ${(dPT < 0 ? legLabel : legLabelDn)[tl[0]]}, ${dPT < 0 ? 'lengthening' : 'tightening'} the haul cycle`); }
-                if (Math.abs(paB - paA) > 0.3) bits.push(`machines are mechanically available ${paB < paA ? 'less' : 'more'} of the time`);
-                exec.push(`Output itself — the overburden actually moved — ${b.bcm < a.bcm ? 'falls' : 'rises'} about ${Math.abs((b.bcm - a.bcm) / a.bcm * 100).toFixed(0)}%, and the cause is operational rather than commercial: ${bits.join('; and ')}. The fleet is unchanged, so this feeds straight through to the tonnes moved.`);
-              }
-              if (mA && mB) { const dF = endc(mB) - endc(mA); if (Math.abs(dF) > 1) { const ebC = smy(mB, 'ebitda') - smy(mA, 'ebitda'); const dW = smy(mB, 'dNWC') - smy(mA, 'dNWC'); const arCh = mB.arDays !== mA.arDays, apCh = mB.apDays !== mA.apDays; const rel = Math.abs(dF) > Math.abs(dM) * 1.2 ? `by more than profit alone` : (Math.abs(dF) < Math.abs(dM) * 0.8 ? `though by less than the profit move` : `broadly in step with profit`); let s = `Cash generation ${dF < 0 ? 'weakens' : 'improves'} ${rel}: over the ${mB.nYears}-year plan, cumulative free cash flow ${dF < 0 ? 'falls' : 'rises'} ${aboutM(dF)}. The ${ebC < 0 ? 'lower' : 'higher'} EBITDA accounts for most of it`; if (Math.abs(dW) > 1 && arCh) s += `, and ${dW > 0 ? 'stretching' : 'tightening'} customer payment terms — receivables ${mA.arDays < mB.arDays ? 'out' : 'in'} to ${mB.arDays} days — ${dW > 0 ? 'locks up extra working capital and deepens the cash drain' : 'releases working capital and softens the impact'}`; else if (Math.abs(dW) > 1 && apCh) s += `, with the change in supplier payment terms ${dW > 0 ? 'adding to' : 'easing'} the working-capital swing`; else if (Math.abs(dW) > 1) s += `, with working-capital movements ${dW > 0 ? 'adding to the drain' : 'providing some relief'}`; s += '.'; exec.push(s); } }
-              if (exec.length === 1 && !material.length) exec.push('Beyond that, the two scenarios are economically very similar — nothing material separates them.');
-              const flatLine = flat.length ? `Broadly unchanged (≤1%): ${flat.join(', ')}.` : null;
-              // RISKS
-              const risks = [];
-              if (marginPctB < 10) risks.push(`Margin is thin at ${marginPctB.toFixed(1)}% — little buffer against further cost or rate shocks.`);
-              if (dM < -0.01 * Math.abs(a.margin)) risks.push(`Profit erodes ${usdM(Math.abs(dM))} vs baseline; if this is a plausible downside it is a live exposure.`);
-              if (mA && mB && (endc(mB) - endc(mA)) < -1) risks.push(`Cumulative ${mB.nYears}-yr free cash flow is ${usdM(Math.abs(endc(mB) - endc(mA)))} lower than baseline (${usdM(endc(mA))} → ${usdM(endc(mB))}).`);
-              if (fuelShareB > 28 && Math.abs(effB - effA) > 0.01) risks.push(`Fuel is ${fuelShareB.toFixed(0)}% of all-in cost and the swing is price-led — heavy diesel exposure; absent a pass-through clause it lands on margin.`);
-              if ((hB.trucksExcess || 0) >= 2) risks.push(`~${Math.round(hB.trucksExcess)} surplus trucks carry ownership cost while idle (UA ${uaB.toFixed(0)}%).`);
-              if (hB.capped) risks.push(`Production is capped below capacity (quota/target), so excavators and support gear are under-deployed.`);
-              if (rpbB < rpbA - 0.02) risks.push(`Realised $/BCM falls — rate or quota pressure compressing unit economics.`);
-              if (!risks.length) risks.push('No material risks flagged by the variance thresholds.');
-              // option modelling: derive a new scenario from B and jump the comparison to it
-              const surplusTrucks = Math.round(hB.trucksExcess || 0), surplusLoaders = Math.round(hB.loadersExcess || 0);
-              const sellApply = d => { const isTk = mid => { const m = d.models.find(x => x.id === mid); return /oht|truck|hauler|dump|prime mover/i.test((m && m.category) || ''); }; const isLd = mid => { const bb = d.burnRates.find(x => x.modelId === mid); return bb && (bb.productivity || 0) > 0; }; const meter = u => { const al = d.allocations.find(a => a.unitId === u.id); return al && al.startSmu != null ? al.startSmu : 0; }; const drop = (pred, n) => { if (n < 1) return; const cand = d.units.filter(u => u.type === 'own' && pred(u.modelId)).sort((x, y) => meter(y) - meter(x)).slice(0, n); const ids = new Set(cand.map(u => u.id)); d.units = d.units.filter(u => !ids.has(u.id)); d.allocations = d.allocations.filter(a => !ids.has(a.unitId)); }; drop(isTk, surplusTrucks); drop(isLd, surplusLoaders); };
-              const addOptionScenario = (label, applyFn) => { const src = scenarios.find(s => s.id === B.id) || active; const dd = structuredClone(src.data); applyFn(dd); const sid = 'sc' + Date.now(); setScenarios(p => [...p, { id: sid, name: src.name + ' + ' + label, data: dd }]); setCompareBase(src.id); setCompareWith(sid); };
-              // MANAGEMENT OPTIONS (each with pros / cons; some carry a one-click scenario)
-              const options = [];
-              const surplusN = surplusTrucks + surplusLoaders;
-              if (surplusN >= 2) {
-                options.push({ title: `Sell / divest the ~${surplusN} surplus units`, btn: 'sell surplus', apply: sellApply, pros: ['One-off cash inflow from the used-equipment / scrap sale (improves near-term FCF and liquidity).', 'Removes ongoing depreciation, insurance, registration and standby ownership cost of idle assets.', 'Frees up capital and yard/maintenance capacity; lifts return on capital employed.'], cons: ['Likely a loss on disposal / impairment if sale price is below net book value (P&L hit, though the cash effect is only the shortfall vs proceeds).', 'Loses surge capacity and breakdown cover — costly to re-acquire if volume or quota later recovers.', 'If the units are pledged as bank collateral, a sale may need lender consent, breach the security / borrowing-base covenant, or trigger partial debt repayment.', 'Used heavy-equipment market can be thin and discounted; possible tax on the disposal.'] });
-                options.push({ title: 'Off-hire / sublease or redeploy the surplus', pros: ['Generates rental income or cuts idle cost while RETAINING ownership — bank collateral and balance sheet stay intact.', 'Fully reversible if volume returns; keeps the fleet available for ramp-up.'], cons: ['May be hard to place units; mobilisation, transport and recommissioning costs.', 'Wear, R&M and depreciation continue; counterparty / credit risk on any sublease.'] });
-                options.push({ title: 'Retain as standby (status quo)', pros: ['Maximum flexibility for volume / quota upside and breakdown cover.', 'No impairment; collateral and lending arrangements untouched.'], cons: ['Idle units keep accruing depreciation and standing ownership cost.', 'Capital tied up in non-earning assets — drags ROCE; replacement capex is already deferred (demand-driven), but the carrying cost remains.'] });
-              }
-              if (fuelShareB > 25 && Math.abs(effB - effA) > 0.01) options.push({ title: 'Manage diesel-price exposure (pass-through or hedge)', btn: 'fuel pass-through', apply: d => { d.rates.fuelByOwner = true; d.rates.fuelIndex = null; for (const p of d.pits) p.fuelByOwner = true; }, pros: ['A fuel price-adjustment / pass-through clause removes most diesel risk and protects margin and cash.', 'Hedging gives budget certainty over the contract horizon.'], cons: ['Client may resist a pass-through or trade it for a lower base rate.', 'Hedging carries premium, margin-call and basis risk; reimbursement indexation can lag pump prices.'] });
-              if (hB.capped) options.push({ title: 'Pursue RKAB quota uplift / additional pit access', btn: 'lift quota', apply: d => { d.quotaPct = null; d.productionTarget = null; }, pros: ['Converts idle capacity into volume and revenue; improves fixed-cost absorption.', 'Defers any fleet-disposal decision by using the equipment you already own.'], cons: ['Regulatory approval is uncertain and can be slow.', 'May require capex (haul roads, additional support gear) and environmental / permitting work.'] });
-              if (marginPctB < 10) options.push({ title: 'Re-open commercial terms (rate / BCM or volume)', btn: '+10% rate', apply: d => { const f = 1.1; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); }, pros: ['A higher rate/BCM lifts margin directly; more volume dilutes fixed overhead and uses idle capacity.'], cons: ['Commercial pushback and relationship risk; volume needs quota headroom and possibly capex; tender / competitive exposure.'] });
-              if (Math.abs((b.pm + b.repair) - (a.pm + a.repair)) > 0.03 * a.cost) options.push({ title: 'Tighten maintenance strategy', pros: ['Reviewing PM intervals and component lives on the worst-variance units (see equipment table) can cut the R&M swing.', 'Better PA scheduling lifts availability without buying iron.'], cons: ['Under-maintaining to save cost raises breakdown and unplanned-downtime risk; needs reliable component-life data.'] });
-              if (!options.length) options.push({ title: 'No structural action indicated', pros: ['Variances are immaterial — the two scenarios are economically similar.'], cons: ['Continue to monitor the drivers above for drift.'] });
-              const Col = ({ title, items, color }) => <div style={{ flex: '1 1 300px', minWidth: 260 }}><div className="subh" style={{ color, marginTop: 0 }}>{title}</div><ul style={{ margin: 0, paddingLeft: 18 }}>{items.map((t, i) => <li key={i} style={{ marginBottom: 6, lineHeight: 1.4 }}>{t}</li>)}</ul></div>;
-              const OptCard = ({ o }) => <div style={{ border: '1px solid #332c22', borderRadius: 6, padding: '10px 12px', marginBottom: 10 }}><div style={{ marginBottom: 6, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><span className="b">{o.title}</span>{o.apply && <button className="sbtn" onClick={() => addOptionScenario(o.btn, o.apply)}>+ Add as scenario ↳ compare</button>}</div><div style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}><div style={{ flex: '1 1 260px', minWidth: 240 }}><div style={{ color: '#7fb069', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>PROS</div><ul style={{ margin: 0, paddingLeft: 16 }}>{o.pros.map((p, i) => <li key={i} style={{ marginBottom: 3, lineHeight: 1.4 }}>{p}</li>)}</ul></div><div style={{ flex: '1 1 260px', minWidth: 240 }}><div style={{ color: '#e0584a', fontSize: 11, fontWeight: 600, marginBottom: 3 }}>CONS</div><ul style={{ margin: 0, paddingLeft: 16 }}>{o.cons.map((p, i) => <li key={i} style={{ marginBottom: 3, lineHeight: 1.4 }}>{p}</li>)}</ul></div></div></div>;
-              return <Panel title={'Executive summary — ' + B.name + ' vs ' + A.name}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24 }}>
-                  <Col title="Executive summary" items={exec} color="#7fb0c0" />
-                  <Col title="Key risks" items={risks} color="#e0584a" />
-                </div>
-                <button className="sbtn" style={{ marginTop: 6 }} onClick={() => setShowLedger(s => !s)}>{showLedger ? '▾ Hide' : '▸ Show'} full variance ledger ({material.length} items)</button>
-                {showLedger && <div style={{ marginTop: 10, borderTop: '1px solid #332c22', paddingTop: 10 }}>
-                  <div className="subh" style={{ marginTop: 0 }}>Full variance ledger — every variable</div>
-                  <ul style={{ margin: 0, paddingLeft: 18, columns: 2, columnGap: 28 }}>{material.map((t, i) => <li key={i} style={{ marginBottom: 4, lineHeight: 1.35, breakInside: 'avoid' }}>{t}</li>)}</ul>
-                  {flatLine && <div className="note" style={{ marginTop: 8 }}>{flatLine}</div>}
-                </div>}
-                <div className="subh" style={{ color: '#f5b21a' }}>Management options — pros &amp; cons</div>
-                {options.map((o, i) => <OptCard key={i} o={o} />)}
-                <div className="note">The executive summary keeps the headline movers; expand the ledger to see <b>every</b> driver, cost bucket, UA component, cycle leg and cash-flow line. Options are trade-offs for management to weigh — not financial advice. Where a one-click <b>Add as scenario</b> is shown, it clones <i>{B.name}</i>, applies a first-pass model of that lever and jumps the comparison to it so you can read the figures immediately; the equipment-sale model removes the surplus units (and so understates the one-off impairment and salvage shown in the cash-flow panel — and ignores any bank-collateral / covenant constraints, which remain a management judgement).</div>
-              </Panel>;
-            })()}
           </>;
         })()}
 
@@ -2170,16 +2484,16 @@ export default function App() {
             <Panel title="Multi-year projection — assumptions" action={<Sel value={multiView} onChange={setMultiView} options={[{ v: 'all', l: 'Year by year' }, ...multi.years.map(y => ({ v: String(y.year), l: y.year + ' · monthly' }))]} />}>
               <div className="rategrid">
                 <label>Projection years <Num value={data.proj.years} onChange={v => update(d => d.proj.years = Math.max(1, Math.min(15, Math.round(v))))} w={70} /></label>
-                <label>Volume growth %/yr <Num value={+((data.proj.volGrowth || 0) * 100).toFixed(1)} onChange={v => update(d => d.proj.volGrowth = (v || 0) / 100)} w={70} /></label>
-                <label>AR days (receivables) <Num value={data.proj.arDays} onChange={v => update(d => d.proj.arDays = Math.max(0, v))} w={70} /></label>
-                <label>AP days (payables) <Num value={data.proj.apDays} onChange={v => update(d => d.proj.apDays = Math.max(0, v))} w={70} /></label>
+                <label>Volume growth %/yr <span className="mut">(default)</span> <Num value={+((data.proj.volGrowth || 0) * 100).toFixed(1)} onChange={v => update(d => d.proj.volGrowth = (v || 0) / 100)} w={70} /></label>
+                <label>AR days <span className="mut">(default)</span> <Num value={data.proj.arDays} onChange={v => update(d => d.proj.arDays = Math.max(0, v))} w={70} /></label>
+                <label>AP days <span className="mut">(default)</span> <Num value={data.proj.apDays} onChange={v => update(d => d.proj.apDays = Math.max(0, v))} w={70} /></label>
               </div>
               <div className="note">Each year rolls every machine's meter forward by its annual SMU; depreciation tapers as units age and resets when a unit is replaced. <b>Volume growth</b> is met by <b>adding owned equipment</b>: excavators and support scale with the volume target each year, while haul trucks are added only once the existing surplus is absorbed — so the build-up shows as <b>growth capex</b> (separate from replacement capex), and the new units then age and replace on their own cycle. Other utilisation and rates are held at current settings across all {multi.nYears} years (edit the base case on the other tabs, or stack a preset, to flex them). Figures are nominal USD, pre-tax and pre-financing.</div>
             </Panel>
 
             {multiView === 'all' ? (<>
 
-            <Panel title={'P&L projection — ' + multi.baseYear + '–' + (multi.baseYear + multi.nYears - 1)}>
+            <Panel title={'P&L projection — ' + multi.baseYear + '\u2013' + (multi.baseYear + multi.nYears - 1)}>
               <div className="scrollx">
                 <table className="tbl" style={{ minWidth: 560 }}>
                   <thead><tr><th>USD</th>{yrs.map(y => <th key={y.year} className="r">{y.year}</th>)}</tr></thead>
@@ -2189,7 +2503,7 @@ export default function App() {
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>BCM (M)</td>{yrs.map(y => <td key={y.year} className="r mut">{(y.bcm / 1e6).toFixed(1)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Owned excavators / trucks</td>{yrs.map(y => <td key={y.year} className="r mut">{y.haul ? y.haul.nLoaders + ' / ' + y.haul.nTrucks : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Units added (growth)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.adds > 0 ? '#7fb069' : undefined }}>{y.adds > 0 ? '+' + y.adds : '—'}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Retired into surplus (no capex)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.retiredNoRepl > 0 ? '#7fb069' : undefined }}>{y.retiredNoRepl > 0 ? '−' + y.retiredNoRepl : '—'}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Retired into surplus (no capex)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.retiredNoRepl > 0 ? '#7fb069' : undefined }}>{y.retiredNoRepl > 0 ? '\u2212' + y.retiredNoRepl : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Trucks needed / owned</td>{yrs.map(y => <td key={y.year} className="r mut">{y.haul ? Math.round(y.haul.trucksNeeded) + ' / ' + y.haul.nTrucks : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Surplus trucks (standby)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.haul && y.haul.trucksExcess >= 1 ? '#e0584a' : undefined }}>{y.haul ? (y.haul.trucksExcess >= 1 ? '+' + Math.round(y.haul.trucksExcess) : (y.haul.truckLimited ? 'short' : '0')) : '—'}</td>)}</tr>
                   </tbody>
@@ -2203,9 +2517,9 @@ export default function App() {
                 <table className="tbl" style={{ minWidth: 480 }}>
                   <thead><tr><th>Year</th><th className="r">Units replaced</th><th className="r">Retired into surplus</th><th className="r">Replacement capex</th><th>Replaced assets</th></tr></thead>
                   <tbody>
-                    {yrs.map(y => { const rs = repByYear[y.year] || []; const rep = rs.filter(r => r.replaced !== false); const ret = rs.filter(r => r.replaced === false); return <tr key={y.year}><td>{y.year}</td><td className="r b">{rep.length || '—'}</td><td className="r b" style={{ color: ret.length ? '#7fb069' : undefined }}>{ret.length ? '−' + ret.length : '—'}</td><td className="r b">{rep.length ? f0(y.replCapex) : '—'}</td><td className="mut" style={{ fontSize: 11 }}>{rep.length ? rep.map(r => r.oldAsset + '→' + r.newAsset).slice(0, 6).join(', ') + (rep.length > 6 ? ' +' + (rep.length - 6) : '') : '—'}</td></tr>; })}
+                    {yrs.map(y => { const rs = repByYear[y.year] || []; const rep = rs.filter(r => r.replaced !== false); const ret = rs.filter(r => r.replaced === false); return <tr key={y.year}><td>{y.year}</td><td className="r b">{rep.length || '—'}</td><td className="r b" style={{ color: ret.length ? '#7fb069' : undefined }}>{ret.length ? '\u2212' + ret.length : '—'}</td><td className="r b">{rep.length ? f0(y.replCapex) : '—'}</td><td className="mut" style={{ fontSize: 11 }}>{rep.length ? rep.map(r => r.oldAsset + '\u2192' + r.newAsset).slice(0, 6).join(', ') + (rep.length > 6 ? ' +' + (rep.length - 6) : '') : '—'}</td></tr>; })}
                   </tbody>
-                  <tfoot><tr className="totrow"><td>Total</td><td className="r b">{multi.replacements.filter(r => r.replaced !== false).length}</td><td className="r b" style={{ color: '#7fb069' }}>{(() => { const n = multi.replacements.filter(r => r.replaced === false).length; return n ? '−' + n : '—'; })()}</td><td className="r b">{f0(yrs.reduce((s, y) => s + y.replCapex, 0))}</td><td /></tr></tfoot>
+                  <tfoot><tr className="totrow"><td>Total</td><td className="r b">{multi.replacements.filter(r => r.replaced !== false).length}</td><td className="r b" style={{ color: '#7fb069' }}>{(() => { const n = multi.replacements.filter(r => r.replaced === false).length; return n ? '\u2212' + n : '—'; })()}</td><td className="r b">{f0(yrs.reduce((s, y) => s + y.replCapex, 0))}</td><td /></tr></tfoot>
                 </table>
               </div>
               <div className="note">When a unit's meter reaches its target lifetime SMU it is retired that month (stops incurring all cost) and scrapped/sold for its salvage value. A like-for-like replacement (same ID + an &ldquo;R&rdquo; suffix, e.g. HT001 → HT001R) is bought <b>only if the fleet would otherwise fall below what production and haulage need</b>; while surplus capacity exists, the worn unit is instead <b>retired into the surplus and no capex is spent</b> (shown in the green column). This is why owned units draw down over time when there is slack, and replacement spend is far lower than a naïve 1-for-1 renewal. Capex is at current real cost (no escalation); the new unit depreciates fresh and resets its R&M clock. Support gear has no surplus pool, so it is always replaced. Switch to a monthly view to see the exact month each replacement lands.</div>
@@ -2232,10 +2546,10 @@ export default function App() {
                   <thead><tr><th>USD</th>{yrs.map(y => <th key={y.year} className="r">{y.year}</th>)}</tr></thead>
                   <tbody>
                     <tr><td className="b">EBITDA</td>{yrs.map(y => <td key={y.year} className="r b">{f0(y.ebitda)}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Receivables (AR, {multi.arDays}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ar)}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Payables (AP, {multi.apDays}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ap)}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Receivables (AR, {Math.round(multi.arDays)}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ar)}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Payables (AP, {Math.round(multi.apDays)}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ap)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Net working capital</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.nwc)}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>(Δ working capital)</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.dNWC > 0 ? '#e0584a' : '#7fb069' }}>{y.dNWC >= 0 ? '(' + f0(y.dNWC).replace('$', '$') + ')' : f0(-y.dNWC)}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>(\u0394 working capital)</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.dNWC > 0 ? '#e0584a' : '#7fb069' }}>{y.dNWC >= 0 ? '(' + f0(y.dNWC).replace('$', '$') + ')' : f0(-y.dNWC)}</td>)}</tr>
                     <tr className="totrow"><td>Operating cash flow</td>{yrs.map(y => <td key={y.year} className="r b">{f0(y.cfo)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Growth capex</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.growthCapex > 0 ? '#e0584a' : undefined }}>{y.growthCapex > 0 ? '(' + f0(y.growthCapex) + ')' : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Replacement capex</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.replCapex > 0 ? '#e0584a' : undefined }}>{y.replCapex > 0 ? '(' + f0(y.replCapex) + ')' : '—'}</td>)}</tr>
@@ -2256,7 +2570,7 @@ export default function App() {
                   <Bar dataKey="Free cash flow" fill="#f5b21a" radius={[3, 3, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>
-              <div className="note">EBITDA = gross profit + depreciation (depreciation is non-cash; rental stays a cash cost). Operating cash flow = EBITDA less the change in net working capital, where receivables run at {multi.arDays} days of revenue and payables at {multi.apDays} days of cash operating cost — so the AR&gt;AP gap ties up cash, most visibly in year one as the position builds and in any year revenue grows. Free cash flow then deducts replacement capex. Pre-tax and pre-interest; a debt schedule or tax layer can be added on top.</div>
+              <div className="note">EBITDA = gross profit + depreciation (depreciation is non-cash; rental stays a cash cost). Operating cash flow = EBITDA less the change in net working capital, where receivables run at {Math.round(multi.arDays)} days of revenue and payables at {Math.round(multi.apDays)} days of cash operating cost — so the AR&gt;AP gap ties up cash, most visibly in year one as the position builds and in any year revenue grows. Free cash flow then deducts replacement capex. Pre-tax and pre-interest; a debt schedule or tax layer can be added on top.</div>
             </Panel>
             </>) : (() => {
               const y = multi.years.find(yy => String(yy.year) === multiView); if (!y) return null;
@@ -2285,7 +2599,7 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
-                  <div className="note">{y.capex > 0 ? ('Replacement lands in the month each unit reaches its target lifetime SMU — ' + ms.filter(x => x.capex > 0).map(x => MONTHS[x.m]).join(', ') + ' in ' + y.year + '. The old unit retires that month (stops all cost) and the suffixed replacement (e.g. HT001 → HT001R) enters service the same month, depreciating fresh and resetting its R&M clock.') : ('No units reach target lifetime SMU in ' + y.year + ' — no replacement capex this year.')}</div>
+                  <div className="note">{y.capex > 0 ? ('Replacement lands in the month each unit reaches its target lifetime SMU \u2014 ' + ms.filter(x => x.capex > 0).map(x => MONTHS[x.m]).join(', ') + ' in ' + y.year + '. The old unit retires that month (stops all cost) and the suffixed replacement (e.g. HT001 \u2192 HT001R) enters service the same month, depreciating fresh and resetting its R&M clock.') : ('No units reach target lifetime SMU in ' + y.year + ' \u2014 no replacement capex this year.')}</div>
                 </Panel>
                 <Panel title={'Cash flow — ' + y.year + ' (monthly)'}>
                   <div className="scrollx">
@@ -2303,7 +2617,7 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
-                  <div className="note">Same basis as the annual view: EBITDA = gross profit + depreciation; operating cash flow nets the monthly change in working capital (receivables {multi.arDays}d, payables {multi.apDays}d on annualised run-rate); free cash flow then deducts replacement capex. Cumulative FCF runs continuously across years, so January here picks up from the prior December. Pre-tax and pre-financing.</div>
+                  <div className="note">Same basis as the annual view: EBITDA = gross profit + depreciation; operating cash flow nets the monthly change in working capital (receivables {Math.round(multi.arDays)}d, payables {Math.round(multi.apDays)}d on annualised run-rate; blended revenue-weighted across pits); free cash flow then deducts replacement capex. Cumulative FCF runs continuously across years, so January here picks up from the prior December. Pre-tax and pre-financing.</div>
                 </Panel>
               </>);
             })()}
@@ -2450,29 +2764,65 @@ export default function App() {
         </>)}
 
         {tab === 'burn' && (<>
-          <Panel title="Haulage & OB target — inputs">
-            <div className="rategrid">
-              <label>OB target volume (BCM/yr) <Num value={data.productionTarget || 0} onChange={v => update(d => d.productionTarget = v > 0 ? v : null)} w={120} /></label>
-              <label>Truck payload (BCM) <Num value={data.haul.truckPayloadBcm} onChange={v => update(d => d.haul.truckPayloadBcm = v)} w={70} /></label>
-              <label>Speed loaded (km/h) <Num value={data.haul.speedLoadedKmh} onChange={v => update(d => d.haul.speedLoadedKmh = v)} w={70} /></label>
-              <label>Speed empty (km/h) <Num value={data.haul.speedEmptyKmh} onChange={v => update(d => d.haul.speedEmptyKmh = v)} w={70} /></label>
-              <label>Spot @ load (min) <Num value={data.haul.spotLoadMin} onChange={v => update(d => d.haul.spotLoadMin = v)} w={60} /></label>
-              <label>Spot @ dump (min) <Num value={data.haul.spotDumpMin} onChange={v => update(d => d.haul.spotDumpMin = v)} w={60} /></label>
-              <label>Dump (min) <Num value={data.haul.dumpMin} onChange={v => update(d => d.haul.dumpMin = v)} w={60} /></label>
-              <label>Queue (min) <Num value={data.haul.queueMin} onChange={v => update(d => d.haul.queueMin = v)} w={60} /></label>
-            </div>
-            {(() => { const dm = Array.isArray(data.haul.distanceKm) ? data.haul.distanceKm : Array(12).fill(data.haul.distanceKm ?? 2.5); const setAll = v => update(d => d.haul.distanceKm = Array(12).fill(v)); return (
-              <div style={{ marginTop: 10 }}>
-                <div className="catname" style={{ marginBottom: 6 }}>OB haul distance by month (km) — lengthens as the pit deepens
-                  <button className="iobtn sm" style={{ marginLeft: 8 }} onClick={() => setAll(+(dm.reduce((a, b) => a + b, 0) / 12).toFixed(2))}>flatten to avg</button>
+          <Panel title="Haulage & OB target — inputs (per site / pit)">
+            {(() => {
+              const isGlobal = haulScope === 'global';
+              const kind = haulScope.startsWith('site:') ? 'site' : haulScope.startsWith('pit:') ? 'pit' : 'global';
+              const id = isGlobal ? null : haulScope.slice(haulScope.indexOf(':') + 1);
+              const obj = kind === 'site' ? data.sites.find(s => s.id === id) : kind === 'pit' ? data.pits.find(p => p.id === id) : data;
+              const inh = kind === 'pit' ? '(blank = inherit site / global)' : kind === 'site' ? '(blank = inherit global)' : '';
+              // read a haul field at this scope (global reads data.haul.<k>; site/pit read .haul.<k> override, may be undefined)
+              const hv = k => isGlobal ? data.haul[k] : (obj && obj.haul ? obj.haul[k] : undefined);
+              const setHv = (k, v) => update(d => { const o = kind === 'site' ? d.sites.find(s => s.id === id) : kind === 'pit' ? d.pits.find(p => p.id === id) : null; if (isGlobal) { d.haul[k] = v; } else { o.haul = o.haul || {}; if (v === '' || v == null) delete o.haul[k]; else o.haul[k] = v; } });
+              const obAbs = isGlobal ? (data.productionTarget || 0) : (obj ? (obj.obTarget || 0) : 0);
+              const setObAbs = v => update(d => { if (isGlobal) d.productionTarget = v > 0 ? v : null; else { const o = kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id); o.obTarget = v > 0 ? v : null; } });
+              const quota = isGlobal ? (data.quotaPct ?? '') : (obj ? (obj.quotaPct ?? '') : '');
+              const setQuota = v => update(d => { const tgt = isGlobal ? d : (kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id)); tgt.quotaPct = (v === '' || v == null || v <= 0 || v >= 1) ? null : v; });
+              const scopeOpts = [{ v: 'global', l: 'Global default' }, ...data.sites.map(s => ({ v: 'site:' + s.id, l: 'Site — ' + s.name })), ...data.pits.map(p => ({ v: 'pit:' + p.id, l: 'Pit — ' + (data.sites.find(s => s.id === p.siteId) || {}).name + ' / ' + p.name }))];
+              const dmRaw = isGlobal ? data.haul.distanceKm : (obj && obj.haul ? obj.haul.distanceKm : undefined);
+              const dm = Array.isArray(dmRaw) ? dmRaw : (dmRaw != null ? Array(12).fill(dmRaw) : null);
+              const setDistAll = v => update(d => { const o = isGlobal ? d.haul : ((kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id)).haul = (kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id)).haul || {}); o.distanceKm = Array(12).fill(v); });
+              const setDistM = (m, nv) => update(d => { let o; if (isGlobal) o = d.haul; else { const t = kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id); t.haul = t.haul || {}; o = t.haul; } const cur = Array.isArray(o.distanceKm) ? o.distanceKm.slice() : (o.distanceKm != null ? Array(12).fill(o.distanceKm) : Array(12).fill(data.haul.distanceKm && Array.isArray(data.haul.distanceKm) ? data.haul.distanceKm[m] : 2.5)); cur[m] = nv; o.distanceKm = cur; });
+              const clearOverrides = () => update(d => { const o = kind === 'site' ? d.sites.find(s => s.id === id) : d.pits.find(p => p.id === id); if (o) { delete o.haul; o.obTarget = null; o.quotaPct = null; } });
+              return (<>
+                <div className="manctl" style={{ marginBottom: 10 }}>
+                  <div className="ctl"><label>Editing scope</label><Sel value={haulScope} onChange={setHaulScope} options={scopeOpts} /></div>
+                  {!isGlobal && <button className="sbtn" onClick={clearOverrides}>clear this {kind}'s overrides</button>}
                 </div>
-                <div className="scrollx"><table className="tbl"><thead><tr>{MONTHS.map(mo => <th key={mo} className="r">{mo}</th>)}</tr></thead>
-                  <tbody><tr>{dm.map((v, m) => <td key={m} className="r"><Num value={v} onChange={nv => update(d => { const a = Array.isArray(d.haul.distanceKm) ? d.haul.distanceKm.slice() : Array(12).fill(d.haul.distanceKm ?? 2.5); a[m] = nv; d.haul.distanceKm = a; })} w={62} /></td>)}</tr></tbody>
-                </table></div>
-              </div>
-            ); })()}
-            <div className="note">OB volume is produced by the loaders (productivity below); the truck cycle (distance ÷ speeds + spot/load/dump/queue) sets how many trucks are needed to haul it, and OB target volume caps total production. <b>Haul distance is set per month</b> — a longer haul lowers truck productivity and raises trucks-per-excavator, absorbing the surplus (and eventually capping production if trucks run short). Leave OB target at 0 for no cap. See the month-by-month loader/hauler match on the Results tab.</div>
+                <div className="rategrid">
+                  <label>OB target (BCM/yr) <Num value={obAbs} onChange={setObAbs} w={120} /></label>
+                  <label>RKAB quota (0–1) <Num value={quota} onChange={setQuota} w={70} /></label>
+                  <label>Truck payload (BCM) <Num value={hv('truckPayloadBcm')} onChange={v => setHv('truckPayloadBcm', v)} w={70} /></label>
+                  <label>Speed loaded (km/h) <Num value={hv('speedLoadedKmh')} onChange={v => setHv('speedLoadedKmh', v)} w={70} /></label>
+                  <label>Speed empty (km/h) <Num value={hv('speedEmptyKmh')} onChange={v => setHv('speedEmptyKmh', v)} w={70} /></label>
+                  <label>Spot @ load (min) <Num value={hv('spotLoadMin')} onChange={v => setHv('spotLoadMin', v)} w={60} /></label>
+                  <label>Spot @ dump (min) <Num value={hv('spotDumpMin')} onChange={v => setHv('spotDumpMin', v)} w={60} /></label>
+                  <label>Dump (min) <Num value={hv('dumpMin')} onChange={v => setHv('dumpMin', v)} w={60} /></label>
+                  <label>Queue (min) <Num value={hv('queueMin')} onChange={v => setHv('queueMin', v)} w={60} /></label>
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <div className="catname" style={{ marginBottom: 6 }}>OB haul distance by month (km){isGlobal ? ' — lengthens as the pit deepens' : ''}
+                    {dm && <button className="iobtn sm" style={{ marginLeft: 8 }} onClick={() => setDistAll(+(dm.reduce((a, b) => a + b, 0) / 12).toFixed(2))}>flatten to avg</button>}
+                    {!isGlobal && !dm && <button className="add" style={{ marginLeft: 8 }} onClick={() => setDistAll(+(Array.isArray(data.haul.distanceKm) ? (data.haul.distanceKm.reduce((a, b) => a + b, 0) / 12) : (data.haul.distanceKm ?? 2.5)).toFixed(2))}>+ override distance</button>}
+                  </div>
+                  {dm ? <div className="scrollx"><table className="tbl"><thead><tr>{MONTHS.map(mo => <th key={mo} className="r">{mo}</th>)}</tr></thead>
+                    <tbody><tr>{dm.map((v, m) => <td key={m} className="r"><Num value={v} onChange={nv => setDistM(m, nv)} w={62} /></td>)}</tr></tbody>
+                  </table></div> : <div className="note" style={{ marginTop: 0 }}>Inheriting distance from {kind === 'pit' ? 'site / global' : 'global'} (avg {(Array.isArray(data.haul.distanceKm) ? data.haul.distanceKm.reduce((a, b) => a + b, 0) / 12 : (data.haul.distanceKm ?? 2.5)).toFixed(1)} km).</div>}
+                </div>
+                <div className="note">{isGlobal
+                  ? <>These are the <b>global defaults</b>. Select a site or pit above to set overrides for that level. OB volume is produced by the loaders; the truck cycle (distance ÷ speeds + spot/load/dump/queue) sets how many trucks are needed, and the OB target / RKAB quota caps production. Leave OB target at 0 for no cap.</>
+                  : <>Editing <b>{kind === 'site' ? 'site' : 'pit'} «{obj && obj.name}»</b> {inh}. Any blank haul field falls back {kind === 'pit' ? 'to the site, then the global default' : 'to the global default'}. <b>OB target</b> is an absolute BCM/yr for this {kind}; a <b>site</b> target is split across its pits by capacity. <b>RKAB quota</b> applies as a fraction of this {kind}'s own capacity. Resolution order: pit → site → global.</>}</div>
+              </>);
+            })()}
           </Panel>
+          {(() => { const bp = (results.totals.haul && results.totals.haul.byPit) || []; if (bp.length <= 1) return null; return (
+            <Panel title="Resolved haulage by pit (after pit → site → global inheritance)">
+              <div className="scrollx"><table className="tbl">
+                <thead><tr><th>Pit</th><th className="r">OB target</th><th className="r">Avg dist (km)</th><th className="r">Spd L/E (km/h)</th><th className="r">Payload</th><th className="r">Queue (min)</th><th className="r">Truck prod (BCM/hr)</th><th className="r">Trucks need/excess</th><th className="r">Exc. excess</th><th>Status</th></tr></thead>
+                <tbody>{bp.map(p => <tr key={p.id}><td className="b">{p.name}</td><td className="r">{p.obTarget != null ? num(Math.round(p.obTarget)) : <span className="mut">uncapped</span>}</td><td className="r">{p.dist.toFixed(2)}</td><td className="r">{p.spdLoaded.toFixed(0)}/{p.spdEmpty.toFixed(0)}</td><td className="r">{p.payload}</td><td className="r">{p.queue.toFixed(2)}</td><td className="r">{Math.round(p.pTruck)}</td><td className="r">{Math.round(p.trucksNeeded)}/{Math.round(p.trucksExcess)}</td><td className="r">{p.loadersExcess >= 0.5 ? Math.round(p.loadersExcess) : '—'}</td><td className="mut">{p.truckLimited ? 'truck-limited' : p.capped ? 'capped' : 'full'}</td></tr>)}</tbody>
+              </table></div>
+              <div className="note">Each pit runs its own cycle and caps independently on its own loader capacity, truck haulage capacity and OB target / quota. <b>Truck-limited</b> = too few trucks for the OB available; <b>capped</b> = production held below capacity by an OB target / RKAB quota; <b>full</b> = unconstrained.</div>
+            </Panel>); })()}
           <Panel title="Equipment production parameters — by model × site × pit" action={<button className="add" onClick={() => update(d => d.burnRates.push({ id: 'b' + Date.now(), modelId: d.models[0].id, siteId: '*', pitId: '*', productivity: 0, prod: 100, support: 30, rmPerHr: 30 }))}>+ row</button>}>
             <div className="scrollx">
               <table className="tbl">
@@ -2535,7 +2885,7 @@ export default function App() {
               <table className="tbl">
                 <thead><tr><Th id="asset" sort={oscSort} onSort={oscSortOn}>Asset</Th><Th id="model" sort={oscSort} onSort={oscSortOn}>Model</Th><Th id="type" sort={oscSort} onSort={oscSortOn}>Type</Th><Th id="open" sort={oscSort} onSort={oscSortOn} cls="r">Open SMU</Th><Th id="end" sort={oscSort} onSort={oscSortOn} cls="r">Year-end SMU</Th><Th id="life" sort={oscSort} onSort={oscSortOn} cls="r">SMU life used</Th><Th id="ow" sort={oscSort} onSort={oscSortOn} cls="r">Annual owning $</Th><Th id="perMo" sort={oscSort} onSort={oscSortOn} cls="r">Avg $/mo</Th></tr></thead>
                 <tbody>
-                  {pageSlice(owningOrder, oscPage, oscPgSize).map(r => <tr key={r.u.id}><td>{r.u.assetNo}</td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.open)}</td><td className="r">{num(r.endSmu)}</td><td className={'r' + (r.lifePct > 90 ? ' over' : '')}>{r.lifePct != null ? r.lifePct.toFixed(0) + '%' : '—'}</td><td className="r b">{usdK(r.ow)}</td><td className="r">{r.perMo != null ? usdK(r.perMo) : '—'}</td></tr>)}
+                  {pageSlice(owningOrder, oscPage, oscPgSize).map(r => <tr key={r.u.id}><td>{r.u.assetNo}</td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.open)}</td><td className="r">{num(r.endSmu)}</td><td className={'r' + (r.lifePct > 90 ? ' over' : '')}>{r.lifePct != null ? r.lifePct.toFixed(0) + '%' : '\u2014'}</td><td className="r b">{usdK(r.ow)}</td><td className="r">{r.perMo != null ? usdK(r.perMo) : '\u2014'}</td></tr>)}
                 </tbody>
               </table>
             </div>
@@ -2550,6 +2900,8 @@ export default function App() {
           const sheet = data.util && data.util[utilPit] && data.util[utilPit][utilYear];
           const um = sheet ? computeUtilMonthly(sheet, +utilYear) : null;
           const setS = fn => update(d => { if (d.util && d.util[utilPit] && d.util[utilPit][utilYear]) fn(d.util[utilPit][utilYear]); });
+          // delays are operational patterns held constant across months AND years, so edit/remove them on every year-sheet of this pit (otherwise a change to 2026 alone would still leave 2027-2031 unchanged)
+          const setDelayAll = fn => update(d => { if (d.util && d.util[utilPit]) for (const y in d.util[utilPit]) { const sh = d.util[utilPit][y]; if (sh && sh.delays) fn(sh); } });
           const createSheet = () => update(d => { d.util = d.util || {}; d.util[utilPit] = d.util[utilPit] || {}; const tmpl = (d.util.p1 && d.util.p1[2026]) || (d.util[utilPit] && Object.values(d.util[utilPit])[0]); d.util[utilPit][utilYear] = tmpl ? structuredClone(tmpl) : { shiftsPerDay: 2, shiftHours: 11, schedMaintPct: 0.08, unschedMaintPct: 0.03, delays: {}, idleDelays: {}, fastingMinPerShift: 60, rainFreq: Array(12).fill(20), rainHrs: Array(12).fill(2.5), slipperyPct: Array(12).fill(0.2), fogMin: Array(12).fill(1), holidayDays: Array(12).fill(0.5), fastingDays: Array(12).fill(0), stopClientDays: Array(12).fill(0) }; });
           return (<>
             <div className="manctl">
@@ -2571,16 +2923,20 @@ export default function App() {
                 <div className="note">Downtime = sched + unsched maintenance (% of calendar) → drives PA. The rest of the losses below are taken out of available time.</div>
               </Panel>
 
-              <Panel title="Operational delays (constant across months)">
+              <Panel title="Operational delays (constant across months & years)">
                 <div className="scrollx">
                   <table className="tbl">
                     <thead><tr><th>Delay</th><th>Status</th><th className="r">Times</th><th className="r">Min</th><th>Per</th></tr></thead>
                     <tbody>
-                      {SB_DELAYS.map(([k, l]) => sheet.delays[k] && <tr key={k}><td>{l}</td><td className="mut">Standby</td><td className="r"><Num value={sheet.delays[k].times} onChange={v => setS(s => s.delays[k].times = v)} w={50} /></td><td className="r"><Num value={sheet.delays[k].min} onChange={v => setS(s => s.delays[k].min = v)} w={60} /></td><td className="mut">{sheet.delays[k].per}</td></tr>)}
+                      {(() => {
+                        const knownKeys = new Set(SB_DELAYS.map(([k]) => k));
+                        const extra = Object.keys(sheet.delays || {}).filter(k => !knownKeys.has(k)).map(k => [k, k.replace(/([A-Z]+)/g, ' $1').replace(/^./, c => c.toUpperCase()).trim()]);
+                        return [...SB_DELAYS, ...extra].map(([k, l]) => sheet.delays[k] && <tr key={k}><td>{l}</td><td className="mut">{knownKeys.has(k) ? 'Standby' : 'Standby · added by scenario'}</td><td className="r"><Num value={sheet.delays[k].times} onChange={v => setDelayAll(s => { if (s.delays[k]) s.delays[k].times = v; })} w={50} /></td><td className="r"><Num value={sheet.delays[k].min} onChange={v => setDelayAll(s => { if (s.delays[k]) s.delays[k].min = v; })} w={60} /></td><td className="mut">{sheet.delays[k].per}{!knownKeys.has(k) && <button className="sbtn" style={{ marginLeft: 8 }} onClick={() => setDelayAll(s => { delete s.delays[k]; })}>✕ remove</button>}</td></tr>);
+                      })()}
                     </tbody>
                   </table>
                 </div>
-                <div className="note">Standby = engine off but available (meal, prayer, blasting, safety, prep, shift change) — this reduces Ready/production time. Idle (engine-on travel & repositioning during breaks) is no longer modelled here per delay; it's a flat % of Ready set on the <b>Rates</b> tab (default 2%) that adds SMU and fuel for costing only, without reducing production or availability.</div>
+                <div className="note">Standby = engine off but available (meal, prayer, blasting, safety, prep, shift change) — this reduces Ready/production time. Edits and removals here <b>apply to every year (2026–2031)</b> of this pit, since delays are treated as a constant operating pattern. Delays added by a <b>scenario or preset</b> (e.g. extra rest/standby time) appear here too, tagged <i>added by scenario</i>, and can be edited or removed. Idle (engine-on travel & repositioning during breaks) is no longer modelled here per delay; it's a flat % of Ready set on the <b>Rates</b> tab (default 2%) that adds SMU and fuel for costing only, without reducing production or availability.</div>
               </Panel>
 
               <Panel title="Weather & calendar losses (per month)">
@@ -2631,7 +2987,7 @@ export default function App() {
         {tab === 'sites' && (<>
           <Panel title="Sites — rate overrides (blank = use global)" action={<button className="add" onClick={() => update(d => d.sites.push({ id: 's' + Date.now(), name: 'New site', fuelPrice: null, laborRate: null, partsMarkup: null, revPerBcm: 2.5 }))}>+ site</button>}>
             <table className="tbl">
-              <thead><tr><th>Site</th><th className="r">Revenue $/BCM</th><th>Fuel</th><th className="r">Max claim L/BCM</th><th className="r">Fuel price $/L</th><th className="r">Labor rate $/hr</th><th className="r">Parts markup</th><th></th></tr></thead>
+              <thead><tr><th>Site</th><th className="r">Revenue $/BCM</th><th>Fuel</th><th className="r">Max claim L/BCM</th><th className="r">Fuel price $/L</th><th className="r">Labor rate $/hr</th><th className="r">Parts markup</th><th className="r">AR days</th><th className="r">AP days</th><th className="r">Growth %/yr</th><th></th></tr></thead>
               <tbody>
                 {data.sites.map((s, i) => <tr key={s.id}>
                   <td><Txt value={s.name} onChange={v => update(d => d.sites[i].name = v)} /></td>
@@ -2641,16 +2997,19 @@ export default function App() {
                   <td className="r"><Num value={s.fuelPrice} onChange={v => update(d => d.sites[i].fuelPrice = v)} w={80} /></td>
                   <td className="r"><Num value={s.laborRate} onChange={v => update(d => d.sites[i].laborRate = v)} w={80} /></td>
                   <td className="r"><Num value={s.partsMarkup} onChange={v => update(d => d.sites[i].partsMarkup = v)} w={70} /></td>
+                  <td className="r"><Num value={s.arDays} onChange={v => update(d => d.sites[i].arDays = (v === '' || v == null) ? null : Math.max(0, v))} w={60} /></td>
+                  <td className="r"><Num value={s.apDays} onChange={v => update(d => d.sites[i].apDays = (v === '' || v == null) ? null : Math.max(0, v))} w={60} /></td>
+                  <td className="r"><Num value={s.volGrowth != null ? +(s.volGrowth * 100).toFixed(1) : ''} onChange={v => update(d => d.sites[i].volGrowth = (v === '' || v == null) ? null : v / 100)} w={70} /></td>
                   <td><button className="del" onClick={() => update(d => { d.sites.splice(i, 1); d.pits = d.pits.filter(p => p.siteId !== s.id); })}>×</button></td>
                 </tr>)}
               </tbody>
             </table>
-            <div className="note"><b>Fuel = Reimbursable</b> means the contractor pays diesel and bills it back to the owner as revenue, up to <b>Max claim</b> (litres of fuel per BCM moved). Consumption above that benchmark is unclaimable — the contractor eats it. Blank Max claim = full reimbursement (no cap). "Contractor pays" = no claim. A pit can override both below.</div>
+            <div className="note"><b>Fuel = Reimbursable</b> means the contractor pays diesel and bills it back to the owner as revenue, up to <b>Max claim</b> (litres of fuel per BCM moved). Consumption above that benchmark is unclaimable — the contractor eats it. Blank Max claim = full reimbursement (no cap). <b>AR / AP days</b> set the working-capital terms for this site's customer (receivables) and suppliers (payables); blank = use the global default on the Multi-year tab. A pit can override revenue, fuel <b>and AR/AP days</b> below.</div>
           </Panel>
 
           <Panel title="Pits (within sites)" action={<button className="add" onClick={() => update(d => d.pits.push({ id: 'p' + Date.now(), siteId: d.sites[0].id, name: 'New pit', revPerBcm: null, fuelByOwner: null, fuelIndex: null }))}>+ pit</button>}>
             <table className="tbl">
-              <thead><tr><th>Pit</th><th>Site</th><th className="r">Revenue $/BCM (blank = site)</th><th>Fuel</th><th className="r">Max claim L/BCM</th><th></th></tr></thead>
+              <thead><tr><th>Pit</th><th>Site</th><th className="r">Revenue $/BCM (blank = site)</th><th>Fuel</th><th className="r">Max claim L/BCM</th><th className="r">AR days</th><th className="r">AP days</th><th className="r">Growth %/yr</th><th></th></tr></thead>
               <tbody>
                 {data.pits.map((p, i) => <tr key={p.id}>
                   <td><Txt value={p.name} onChange={v => update(d => d.pits[i].name = v)} /></td>
@@ -2658,10 +3017,14 @@ export default function App() {
                   <td className="r"><Num value={p.revPerBcm} onChange={v => update(d => d.pits[i].revPerBcm = v)} w={90} /></td>
                   <td><Sel value={p.fuelByOwner == null ? '' : (p.fuelByOwner ? 'y' : 'n')} onChange={v => update(d => d.pits[i].fuelByOwner = v === '' ? null : v === 'y')} options={[{ v: '', l: 'Inherit site' }, { v: 'n', l: 'Contractor pays' }, { v: 'y', l: 'Reimbursable' }]} /></td>
                   <td className="r"><Num value={p.fuelIndex} onChange={v => update(d => d.pits[i].fuelIndex = v)} w={80} /></td>
+                  <td className="r"><Num value={p.arDays} onChange={v => update(d => d.pits[i].arDays = (v === '' || v == null) ? null : Math.max(0, v))} w={60} /></td>
+                  <td className="r"><Num value={p.apDays} onChange={v => update(d => d.pits[i].apDays = (v === '' || v == null) ? null : Math.max(0, v))} w={60} /></td>
+                  <td className="r"><Num value={p.volGrowth != null ? +(p.volGrowth * 100).toFixed(1) : ''} onChange={v => update(d => d.pits[i].volGrowth = (v === '' || v == null) ? null : v / 100)} w={70} /></td>
                   <td><button className="del" onClick={() => update(d => d.pits.splice(i, 1))}>×</button></td>
                 </tr>)}
               </tbody>
             </table>
+            <div className="note">Pit-level AR/AP days and volume growth override the site (blank = inherit site, then global). The Multi-year cash flow blends AR/AP <b>revenue-weighted</b> and growth <b>capacity-weighted</b> across all pits.</div>
             <div className="note">A pit belongs to a site. Units are allocated to pits; productivity, burn, revenue and fuel terms resolve at pit level (pit → site → global) and roll up. Max claim blank = inherit site.</div>
           </Panel>
 
@@ -2777,9 +3140,11 @@ export default function App() {
               <button className="iobtn" onClick={() => fileRef.current.click()}>↑ Import model (JSON)</button>
               <input ref={fileRef} type="file" accept="application/json" style={{ display: 'none' }} onChange={importJSON} />
               <button className="iobtn amber" onClick={exportXLSX}>↓ Export results (Excel)</button>
-              <button className="iobtn" onClick={() => { if (confirm('Reset ALL scenarios back to a single sample base case?')) { setScenarios([{ id: 's1', name: 'Base case', data: buildSeed() }]); setActiveId('s1'); } }}>↺ Reset to sample</button>
+              <button className="iobtn" style={resetArmed ? { borderColor: '#e0584a', color: '#e0584a' } : {}} onClick={() => { if (resetArmed) { setScenarios([{ id: 's1', name: 'Base case', data: buildSeed() }]); setActiveId('s1'); setResetArmed(false); } else { setResetArmed(true); setTimeout(() => setResetArmed(false), 4000); } }}>{resetArmed ? '↺ Confirm reset?' : '↺ Reset to sample'}</button>
+              <button className="iobtn" onClick={saveNow} title="Persist scenarios to this browser">💾 Save scenarios</button>
+              <button className="iobtn" style={clearArmed ? { borderColor: '#e0584a', color: '#e0584a' } : {}} onClick={onClearClick}>{clearArmed ? '🗑 Confirm clear?' : '🗑 Clear saved (browser)'}</button>
             </div>
-            <div className="note">JSON round-trips the full model (master data + plan). Excel exports the computed results (Summary, Monthly, By Unit, Manpower), all in USD. All state is in-memory for this session.</div>
+            <div className="note">Scenarios are now <b>auto-loaded from this browser</b> on start and persist across reloads and code updates — click <b>💾 Save</b> (here or in the top bar) to store the current set; an <i>unsaved changes</i> flag appears when you edit after the last save. {lsOK ? '' : 'NOTE: this environment is blocking browser storage, so in-app save is unavailable — use Export JSON to keep a file.'} <b>Export/Import JSON</b> round-trips the full model to a file (portable backup, e.g. to share or move between machines); Excel exports the computed results. <b>Clear saved</b> forgets the browser copy (current on-screen scenarios stay until reload).</div>
           </Panel>
 
           <Panel title="Upload master data (Excel)">
@@ -2934,7 +3299,6 @@ export default function App() {
             </Panel>
           </>);
         })()}
-
       </main>
     </div>
   );
@@ -3068,6 +3432,4 @@ select.cell{font-family:'Archivo'}
 .ttr span{flex:1}
 .ttr b{font-family:'JetBrains Mono';color:#f0eadc;font-weight:500}
 @media(max-width:820px){.stats{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
-@media(max-width:820px){.stats{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
-input[type=checkbox]{accent-color:#f5b21a;width:15px;height:15px;cursor:pointer}
 `;

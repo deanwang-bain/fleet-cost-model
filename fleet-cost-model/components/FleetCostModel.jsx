@@ -764,7 +764,7 @@ const MASTER_ROWS = [
 ];
 function buildSeed(customRows) {
   const ci = { asset: 0, eqModel: 1, cat: 2, planner: 3, type: 4, loc: 5, aStart: 6, aEnd: 7, disposal: 8, rentRate: 9, minRent: 10, capexDate: 11, capexVal: 12, remLife: 13, usage: 14, openSmu: 15 };
-  const locName = { 'KIM-JMB': 'KIM \u2014 Jambi', 'JKT': 'Jakarta Pool', 'DMP-LHT': 'DMP \u2014 Lahat', 'MHU-KKR': 'MHU \u2014 Kukar', 'BMB-TPN': 'BMB \u2014 Tapin', 'BPN': 'Balikpapan' };
+  const locName = { 'KIM-JMB': 'KIM — Jambi', 'JKT': 'Jakarta Pool', 'DMP-LHT': 'DMP — Lahat', 'MHU-KKR': 'MHU — Kukar', 'BMB-TPN': 'BMB — Tapin', 'BPN': 'Balikpapan' };
   const AUX = /genset|lighting|tower|pump|welding|compres|pontoon|dewater/i, LVRE = /light vehicle|sedan|pickup/i;
   const EXC = /excavator/i, DOZ = /dozer/i, GRD = /grader/i;
   const brandOf = code => { const c = code.toUpperCase(); if (/^(HD|PC|GD|WA|D375|D155|D85)/.test(c)) return 'Komatsu'; if (/^(EX|ZX)/.test(c)) return 'Hitachi'; if (/MILLER/.test(c)) return 'Miller'; if (/SELWOOD/.test(c)) return 'Selwood'; if (/^(7\d\d|3\d\d|9\d\d|D\d|14|16|24|140|6015|6020)/.test(c)) return 'CAT'; return ''; };
@@ -782,7 +782,7 @@ function buildSeed(customRows) {
   const sites = [], pits = [], pitOfLoc = {}; let si = 0;
   for (const r of ROWS) { const loc = r[ci.loc] || 'Unassigned'; if (!pitOfLoc[loc]) { si++; sites.push({ id: 's' + si, name: locName[loc] || loc, fuelPrice: 0.90, laborRate: 10, partsMarkup: 0.15, revPerBcm: 2.5, fuelByOwner: true, fuelIndex: 1.5 }); pits.push({ id: 'p' + si, siteId: 's' + si, name: loc, revPerBcm: 2.5, fuelByOwner: true, fuelIndex: 1.5 }); pitOfLoc[loc] = 'p' + si; } }
   const models = [], modelIdOf = {}; let mi = 0;
-  for (const r of ROWS) { const code = r[ci.eqModel] || 'UNKNOWN'; if (!modelIdOf[code]) { mi++; models.push({ id: 'm' + mi, code, brand: brandOf(code), model: code, classification: classOf(r[ci.cat]), category: r[ci.cat] || '\u2014' }); modelIdOf[code] = 'm' + mi; } }
+  for (const r of ROWS) { const code = r[ci.eqModel] || 'UNKNOWN'; if (!modelIdOf[code]) { mi++; models.push({ id: 'm' + mi, code, brand: brandOf(code), model: code, classification: classOf(r[ci.cat]), category: r[ci.cat] || '—' }); modelIdOf[code] = 'm' + mi; } }
   const burnOf = cat => { const c = (cat || '').toLowerCase(); const sz = +(c.match(/(\d+)\s*t/) || [])[1] || 0;
     // [prodBurn L/hr, supportBurn L/hr, productivity BCM/hr]. Benchmarks (Indonesian mine studies / Cat handbook):
     //   excavator fuel: Liebherr R9100 100t = 85.7 L/hr; R9300 250t = 149 L/hr.
@@ -975,7 +975,7 @@ function useSort(init) { const [s, set] = useState(init || { col: null, dir: 1 }
 const sortCmp = (a, b, dir) => { const na = a == null || a === '', nb = b == null || b === ''; if (na && nb) return 0; if (na) return 1; if (nb) return -1; if (typeof a === 'number' && typeof b === 'number') return (a - b) * dir; return String(a).localeCompare(String(b), undefined, { numeric: true }) * dir; };
 const sortRows = (rows, s, acc) => { if (!s.col || !acc[s.col]) return rows; const f = acc[s.col]; return [...rows].sort((a, b) => sortCmp(f(a), f(b), s.dir)); };
 const sortIdx = (items, s, acc) => { const idx = items.map((_, i) => i); if (!s.col || !acc[s.col]) return idx; const f = acc[s.col]; return idx.sort((a, b) => sortCmp(f(items[a], a), f(items[b], b), s.dir)); };
-function Th({ id, sort, onSort, cls, children }) { const on = sort.col === id; return <th className={(cls || '') + ' sort' + (on ? ' on' : '')} onClick={() => onSort(id)}>{children}<span className="sar">{on ? (sort.dir > 0 ? '\u25B2' : '\u25BC') : '\u21C5'}</span></th>; }
+function Th({ id, sort, onSort, cls, children }) { const on = sort.col === id; return <th className={(cls || '') + ' sort' + (on ? ' on' : '')} onClick={() => onSort(id)}>{children}<span className="sar">{on ? (sort.dir > 0 ? '▲' : '▼') : '⇅'}</span></th>; }
 function usePager(size = 50) { const [page, setPage] = useState(0); const [pageSize, setPageSize] = useState(size); return [page, setPage, pageSize, setPageSize]; }
 const pageSlice = (arr, page, size) => { const pages = Math.max(1, Math.ceil(arr.length / size)); const p = Math.min(page, pages - 1); return arr.slice(p * size, p * size + size); };
 function Pager({ total, page, size, setPage, setSize }) {
@@ -983,11 +983,11 @@ function Pager({ total, page, size, setPage, setSize }) {
   return <div className="pager">
     <span className="pinfo">{total.toLocaleString()} rows</span>
     <div className="pgrp">
-      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(0)} title="First">{'\u00ab'}</button>
-      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(p - 1)} title="Previous">{'\u2039'}</button>
+      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(0)} title="First">{'«'}</button>
+      <button className="pbtn" disabled={p <= 0} onClick={() => setPage(p - 1)} title="Previous">{'‹'}</button>
       <span className="ppage">{total ? p + 1 : 0} / {pages}</span>
-      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(p + 1)} title="Next">{'\u203a'}</button>
-      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(pages - 1)} title="Last">{'\u00bb'}</button>
+      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(p + 1)} title="Next">{'›'}</button>
+      <button className="pbtn" disabled={p >= pages - 1} onClick={() => setPage(pages - 1)} title="Last">{'»'}</button>
     </div>
     <Sel value={String(size)} onChange={v => { setSize(+v); setPage(0); }} options={[25, 50, 100, 200].map(n => ({ v: String(n), l: n + ' / page' }))} />
   </div>;
@@ -996,14 +996,14 @@ function Pager({ total, page, size, setPage, setSize }) {
 // one-click sensitivity scenarios — each transforms a clone of the BASE CASE's data (not the currently selected scenario), so presets never stack on one another
 const PRESETS = [
   { id: 'diesel30', name: 'Diesel +30%', apply: d => { d.rates.fuelPrice = +(d.rates.fuelPrice * 1.3).toFixed(3); for (const s of d.sites) if (s.fuelPrice != null) s.fuelPrice = +(s.fuelPrice * 1.3).toFixed(3); } },
-  { id: 'wet', name: 'Wet (La Ni\u00f1a) year', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 1.35)); sh.rainHrs = sh.rainHrs.map(v => +(v * 1.15).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => Math.min(0.6, +(v * 1.3).toFixed(2))); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 0.93); } },
+  { id: 'wet', name: 'Wet (La Niña) year', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 1.35)); sh.rainHrs = sh.rainHrs.map(v => +(v * 1.15).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => Math.min(0.6, +(v * 1.3).toFixed(2))); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 0.93); } },
   { id: 'dry', name: 'Dry year (+productivity)', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.rainFreq = sh.rainFreq.map(v => Math.round(v * 0.6)); sh.rainHrs = sh.rainHrs.map(v => +(v * 0.8).toFixed(2)); sh.slipperyPct = sh.slipperyPct.map(v => +(v * 0.6).toFixed(2)); } for (const b of d.burnRates) if ((b.productivity || 0) > 0) b.productivity = Math.round(b.productivity * 1.08); } },
   { id: 'rent', name: 'Rent instead of own', apply: d => { for (const u of d.units) if (u.type === 'own') { const mo = u.lifetimeMonths > 0 ? (u.acquisitionCost || 0) / u.lifetimeMonths : 0; u.type = 'rental'; u.rentalBasis = 'monthly'; u.monthlyRentalCost = Math.round(mo * 1.6); u.rentalRatePerHour = null; u.minRentalHours = null; } } },
   { id: 'labor20', name: 'Labor +20%', apply: d => { d.rates.laborRate = +(d.rates.laborRate * 1.2).toFixed(2); for (const s of d.sites) if (s.laborRate != null) s.laborRate = +(s.laborRate * 1.2).toFixed(2); if (d.manpower && d.manpower.costs) for (const k in d.manpower.costs) d.manpower.costs[k] = Math.round(d.manpower.costs[k] * 1.2); } },
-  { id: 'rkab24', name: 'RKAB quota \u221224%', apply: d => { d.quotaPct = 0.76; } },
-  { id: 'rate20', name: 'Production volume \u221220%', apply: d => { d.quotaPct = 0.80; } },
-  { id: 'price20', name: 'Revenue rate \u221220% ($/BCM)', apply: d => { const f = 0.80; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); } },
-  { id: 'quota40', name: 'Quota \u221240%', apply: d => { d.quotaPct = 0.60; } },
+  { id: 'rkab24', name: 'RKAB quota −24%', apply: d => { d.quotaPct = 0.76; } },
+  { id: 'rate20', name: 'Production volume −20%', apply: d => { d.quotaPct = 0.80; } },
+  { id: 'price20', name: 'Revenue rate −20% ($/BCM)', apply: d => { const f = 0.80; d.rates.revPerBcm = +(d.rates.revPerBcm * f).toFixed(4); for (const s of d.sites) if (s.revPerBcm != null) s.revPerBcm = +(s.revPerBcm * f).toFixed(4); for (const p of d.pits) if (p.revPerBcm != null) p.revPerBcm = +(p.revPerBcm * f).toFixed(4); } },
+  { id: 'quota40', name: 'Quota −40%', apply: d => { d.quotaPct = 0.60; } },
   { id: 'underperf', name: 'Low UA + queuing + AR stretch', apply: d => { for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; sh.delays = sh.delays || {}; sh.delays.addedStandby = { times: 1, min: 45, per: 'shift' }; } d.haul = d.haul || {}; d.haul.queueMin = (d.haul.queueMin ?? 1) + 2; d.proj = d.proj || {}; d.proj.arDays = (d.proj.arDays ?? 90) + 30; } },
 ];
 
@@ -1013,7 +1013,7 @@ const COMPARE_METRICS = [
   { id: 'grand', l: 'Total cost', fmt: usdM, get: t => t.cost },
   { id: 'margin', l: 'Gross profit', fmt: usdM, get: t => t.margin },
   { id: 'marginPct', l: 'Margin %', fmt: v => v.toFixed(1) + '%', get: t => t.revenue > 0 ? t.margin / t.revenue * 100 : 0 },
-  { id: 'delta', l: '\u0394 profit vs base', special: true },
+  { id: 'delta', l: 'Δ profit vs base', special: true },
   { id: 'perHr', l: '$/SMU hr', fmt: usd, get: t => t.smu > 0 ? t.cost / t.smu : 0 },
   { id: 'costBcm', l: 'Cost $/BCM', fmt: usd2, get: t => t.bcm > 0 ? t.cost / t.bcm : 0 },
   { id: 'revBcm', l: 'Rev $/BCM', fmt: usd2, get: t => t.bcm > 0 ? t.revenue / t.bcm : 0 },
@@ -1032,7 +1032,7 @@ const COMPARE_METRICS = [
 ];
 
 // ---- Excel template / upload helpers (uploaded files are read as inert data only — never executed) ----
-const sanStr = v => v == null ? '' : String(v).replace(/^[\s=+\-@\t\r\n]+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 120); // strip leading formula-injection chars + control chars, cap length
+const sanStr = v => v == null ? '' : String(v).replace(/^[\s=+\-@\t\r\n]+/, '').replace(/[\x00-\x1F\x7F]/g, '').trim().slice(0, 120); // strip leading formula-injection chars + control chars, cap length
 const sanNum = v => { if (v == null || v === '') return null; const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[^0-9.eE+\-]/g, '')); return isFinite(n) ? n : null; };
 const sanDate = v => { if (v instanceof Date) return v.toISOString().slice(0, 10); const s = sanStr(v); return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null; };
 const mapRow = (r, sch) => sch.map((c, i) => c[1] === 'n' ? sanNum(r[i]) : c[1] === 'd' ? sanDate(r[i]) : sanStr(r[i]));
@@ -1076,10 +1076,10 @@ const SIM_DRIVERS = [
     hint: 'Scales owned-unit acquisition cost — flows into depreciation and replacement capex.',
     apply: (d, v) => { const f = simPctMul(v); for (const u of d.units) if (u.acquisitionCost) u.acquisitionCost = Math.round(u.acquisitionCost * f); } },
   { id: 'quota', label: 'Production quota / volume cap', unit: '%', kind: 'pct', group: 'Production',
-    hint: 'Change in the allowed output cap (e.g. RKAB). \u221210 throttles the fleet to 90% of the current cap; fixed costs stay, so cost/BCM rises.',
+    hint: 'Change in the allowed output cap (e.g. RKAB). −10 throttles the fleet to 90% of the current cap; fixed costs stay, so cost/BCM rises.',
     apply: (d, v) => { const f = simPctMul(v); if (d.productionTarget != null && d.productionTarget > 0) { d.productionTarget = Math.round(d.productionTarget * f); } else { const cur = (d.quotaPct != null && d.quotaPct > 0) ? d.quotaPct : 1; d.quotaPct = Math.max(0.05, Math.min(1, +(cur * f).toFixed(4))); } } },
   { id: 'rainfall', label: 'Rainfall / weather severity', unit: '%', kind: 'pct', group: 'Production',
-    hint: 'Scales rain frequency, rain hours and slippery losses across all pits (La Ni\u00f1a / drought). Wetter = more weather standby, less production.',
+    hint: 'Scales rain frequency, rain hours and slippery losses across all pits (La Niña / drought). Wetter = more weather standby, less production.',
     apply: (d, v) => { const f = simPctMul(v); for (const pid in (d.util || {})) for (const y in d.util[pid]) { const sh = d.util[pid][y]; if (!sh) continue; if (sh.rainFreq) sh.rainFreq = sh.rainFreq.map(x => Math.max(0, Math.round(x * f))); if (sh.rainHrs) sh.rainHrs = sh.rainHrs.map(x => +(x * Math.max(0, 1 + (f - 1) * 0.5)).toFixed(2)); if (sh.slipperyPct) sh.slipperyPct = sh.slipperyPct.map(x => Math.min(0.6, +(x * f).toFixed(3))); } } },
   { id: 'arDays', label: 'Receivable days (payment terms)', unit: 'days', kind: 'add', group: 'Cash',
     hint: 'Adds days to customer payment terms — ties up working capital in the multi-year cash flow.',
@@ -1096,7 +1096,7 @@ function defaultSimSources() {
     { id: 'src1', name: 'Diesel / fuel price', query: 'diesel fuel price Indonesia mining', feed: '', enabled: true },
     { id: 'src2', name: 'Thermal coal price', query: 'Newcastle thermal coal price', feed: '', enabled: true },
     { id: 'src3', name: 'Rupiah / USD (FX)', query: 'rupiah USD exchange rate Bank Indonesia', feed: '', enabled: true },
-    { id: 'src4', name: 'Weather / La Ni\u00f1a (BMKG)', query: 'BMKG La Nina rainfall Kalimantan forecast', feed: '', enabled: true },
+    { id: 'src4', name: 'Weather / La Niña (BMKG)', query: 'BMKG La Nina rainfall Kalimantan forecast', feed: '', enabled: true },
     { id: 'src5', name: 'RKAB / coal output quota', query: 'RKAB coal production quota Indonesia ESDM', feed: '', enabled: true },
     { id: 'src6', name: 'Spare parts / import tariffs', query: 'mining equipment spare parts import tariff Indonesia', feed: '', enabled: true },
     { id: 'src7', name: 'Mining wages / labor', query: 'Indonesia mining wage labor cost', feed: '', enabled: false },
@@ -1109,7 +1109,7 @@ function defaultSimNews() {
   const t = new Date().toISOString().slice(0, 10);
   return [
     { id: 'd1', source: 'Demo', headline: 'Crude rallies as OPEC+ extends supply cuts into next year', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'fuelPrice', value: 12 }] },
-    { id: 'd2', source: 'Demo', headline: 'BMKG flags La Ni\u00f1a: above-normal rain over Kalimantan this wet season', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'rainfall', value: 25 }, { driver: 'productivity', value: -6 }] },
+    { id: 'd2', source: 'Demo', headline: 'BMKG flags La Niña: above-normal rain over Kalimantan this wet season', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'rainfall', value: 25 }, { driver: 'productivity', value: -6 }] },
     { id: 'd3', source: 'Demo', headline: 'Newcastle thermal coal eases on softer China buying', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'revPerBcm', value: -8 }] },
     { id: 'd4', source: 'Demo', headline: 'Rupiah slips past 16,500/USD on hawkish Fed signals', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'fxIdr', value: 6 }] },
     { id: 'd5', source: 'Demo', headline: 'Government tightens 2026 coal output quotas under RKAB', date: t, link: '', note: 'Demo / illustrative.', include: true, impacts: [{ driver: 'quota', value: -10 }] },
@@ -1141,7 +1141,7 @@ function simComputeNet(news, override) {
 function simApplyNet(d, net) {
   for (const D of SIM_DRIVERS) { const v = net[D.id]; if (v != null && Math.abs(v) > 1e-9) D.apply(d, v); }
 }
-function simFmtDelta(r, b) { if (!b) return ''; const d = (r - b) / Math.abs(b) * 100; return (d >= 0 ? '\u25B2 +' : '\u25BC ') + d.toFixed(1) + '% vs base'; }
+function simFmtDelta(r, b) { if (!b) return ''; const d = (r - b) / Math.abs(b) * 100; return (d >= 0 ? '▲ +' : '▼ ') + d.toFixed(1) + '% vs base'; }
 
 export default function App() {
   const [scenarios, setScenarios] = useState(() => [{ id: 's1', name: 'Base case', data: buildSeed() }]);
@@ -1468,8 +1468,8 @@ export default function App() {
           <button className="sbtn" onClick={dupScenario}>Duplicate</button>
           <button className="sbtn" onClick={renameScenario}>Rename</button>
           <button className="sbtn" onClick={delScenario} disabled={scenarios.length <= 1}>Delete</button>
-          <Sel value="" onChange={applyPreset} options={[{ v: '', l: '+ Preset (vs base) \u25be' }, ...PRESETS.map(p => ({ v: p.id, l: p.name }))]} />
-          <Sel value="" onChange={applyPresetStack} options={[{ v: '', l: '\u2295 Stack on ' + (active.id === 's1' ? 'base' : '\u201c' + active.name + '\u201d') + ' \u25be' }, ...PRESETS.map(p => ({ v: p.id, l: '+ ' + p.name }))]} />
+          <Sel value="" onChange={applyPreset} options={[{ v: '', l: '+ Preset (vs base) ▾' }, ...PRESETS.map(p => ({ v: p.id, l: p.name }))]} />
+          <Sel value="" onChange={applyPresetStack} options={[{ v: '', l: '⊕ Stack on ' + (active.id === 's1' ? 'base' : '“' + active.name + '”') + ' ▾' }, ...PRESETS.map(p => ({ v: p.id, l: '+ ' + p.name }))]} />
           <span className="scencount">{scenarios.length} saved</span>
         </div>
       </header>
@@ -1755,7 +1755,7 @@ export default function App() {
               <table className="tbl">
                 <thead><tr><Th id="asset" sort={unitSort} onSort={unitSortOn}>Asset</Th><Th id="model" sort={unitSort} onSort={unitSortOn}>Model</Th><Th id="type" sort={unitSort} onSort={unitSortOn}>Type</Th><Th id="smu" sort={unitSort} onSort={unitSortOn} cls="r">SMU/yr</Th><Th id="bcm" sort={unitSort} onSort={unitSortOn} cls="r">BCM/yr</Th><Th id="rev" sort={unitSort} onSort={unitSortOn} cls="r">Revenue</Th><Th id="f" sort={unitSort} onSort={unitSortOn} cls="r">Fuel</Th><Th id="p" sort={unitSort} onSort={unitSortOn} cls="r">PM</Th><Th id="rp" sort={unitSort} onSort={unitSortOn} cls="r">Repair</Th><Th id="ow" sort={unitSort} onSort={unitSortOn} cls="r">Own/Rent</Th><Th id="t" sort={unitSort} onSort={unitSortOn} cls="r">Total cost</Th><Th id="perHr" sort={unitSort} onSort={unitSortOn} cls="r">Cost/SMU hr</Th></tr></thead>
                 <tbody>
-                  {pageSlice(resultsUnitOrder, unitPage, unitPgSize).map(r => <tr key={r.u.id}><td><button className="linkid" onClick={() => { setDetailUnit(r.u.id); setTab('detail'); }} title="View cost detail">{r.u.assetNo}</button></td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.s)}</td><td className="r">{r.bcm > 0 ? (r.isTruck ? <span className="mut" title="BCM hauled (same material as production — not added to the fleet total)">{num(Math.round(r.bcm))}</span> : num(Math.round(r.bcm))) : '—'}</td><td className="r">{r.rev > 0 ? usdK(r.rev) : '—'}</td><td className="r">{usdK(r.f)}</td><td className="r">{usdK(r.p)}</td><td className="r">{usdK(r.rp)}</td><td className="r">{usdK(r.ow)}</td><td className="r b">{usdK(r.t)}</td><td className="r">{r.perHr != null ? usd(r.perHr) : '\u2014'}</td></tr>)}
+                  {pageSlice(resultsUnitOrder, unitPage, unitPgSize).map(r => <tr key={r.u.id}><td><button className="linkid" onClick={() => { setDetailUnit(r.u.id); setTab('detail'); }} title="View cost detail">{r.u.assetNo}</button></td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.s)}</td><td className="r">{r.bcm > 0 ? (r.isTruck ? <span className="mut" title="BCM hauled (same material as production — not added to the fleet total)">{num(Math.round(r.bcm))}</span> : num(Math.round(r.bcm))) : '—'}</td><td className="r">{r.rev > 0 ? usdK(r.rev) : '—'}</td><td className="r">{usdK(r.f)}</td><td className="r">{usdK(r.p)}</td><td className="r">{usdK(r.rp)}</td><td className="r">{usdK(r.ow)}</td><td className="r b">{usdK(r.t)}</td><td className="r">{r.perHr != null ? usd(r.perHr) : '—'}</td></tr>)}
                 </tbody>
                 <tfoot>
                   {(() => { const T = resultsUnitOrder.reduce((a, r) => { a.s += r.s; if (!r.isTruck) a.bcm += r.bcm; a.rev += r.rev; a.f += r.f; a.p += r.p; a.rp += r.rp; a.ow += r.ow; a.t += r.t; return a; }, { s: 0, bcm: 0, rev: 0, f: 0, p: 0, rp: 0, ow: 0, t: 0 }); return (
@@ -1793,7 +1793,7 @@ export default function App() {
                 const d = b - a, base = Math.abs(a) > 1e-9 ? d / Math.abs(a) * 100 : 0;
                 const good = dir === 0 ? null : (d * dir > 1e-9 ? true : (d * dir < -1e-9 ? false : null));
                 const col = good == null ? '#968b78' : (good ? '#7fb069' : '#e0584a');
-                return <><td className="r">{fmt(a)}</td><td className="r b">{fmt(b)}</td><td className="r" style={{ color: col }}>{d >= 0 ? '+' : '\u2212'}{fmt(Math.abs(d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(a) > 1e-9 ? (base >= 0 ? '+' : '\u2212') + Math.abs(base).toFixed(dp ?? 1) + '%' : '—'}</td></>;
+                return <><td className="r">{fmt(a)}</td><td className="r b">{fmt(b)}</td><td className="r" style={{ color: col }}>{d >= 0 ? '+' : '−'}{fmt(Math.abs(d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(a) > 1e-9 ? (base >= 0 ? '+' : '−') + Math.abs(base).toFixed(dp ?? 1) + '%' : '—'}</td></>;
               };
               const fInt = x => num(Math.round(x)), fPct = x => x.toFixed(1) + '%', fBcmHr = x => num(Math.round(x)), fBcm = x => (x / 1e6).toFixed(2) + 'M', fUsd2 = x => '$' + x.toFixed(2), fUsd3 = x => '$' + x.toFixed(3), fML = x => (x / 1e6).toFixed(1), fM = x => usdM(x);
               const driverRows = [
@@ -1856,13 +1856,13 @@ export default function App() {
                 </Panel>
                 {(() => {
                   const avA = A.res.availYr, avB = B.res.availYr; const availA = avA.ready + avA.standby, availB = avB.ready + avB.standby;
-                  const fMin = x => x.toFixed(2) + ''; const pp = (a, b) => { const d = b - a; return { d, txt: (d >= 0 ? '+' : '\u2212') + Math.abs(d).toFixed(1) }; };
+                  const fMin = x => x.toFixed(2) + ''; const pp = (a, b) => { const d = b - a; return { d, txt: (d >= 0 ? '+' : '−') + Math.abs(d).toFixed(1) }; };
                   // UA decomposition: standby causes as % of available time (each is a drag on UA; UA = 100% - sum of these)
                   const uaRows = [
                     ['Rain & slippery', A.totals.sbRain, B.totals.sbRain],
                     ['Fog', A.totals.sbFog, B.totals.sbFog],
                     ['Calendar stoppages (holiday / fasting / client)', A.totals.sbCal, B.totals.sbCal],
-                    ['Operational delays (shift change, blasting, refuel\u2026)', A.totals.sbDelay, B.totals.sbDelay],
+                    ['Operational delays (shift change, blasting, refuel…)', A.totals.sbDelay, B.totals.sbDelay],
                     ['Deployment surplus (idle trucks / capped excavators)', A.totals.sbSurplus, B.totals.sbSurplus],
                   ];
                   const hA = A.totals.haul || {}, hB = B.totals.haul || {}, spA = hA.spot || {}, spB = hB.spot || {};
@@ -1880,7 +1880,7 @@ export default function App() {
                           <thead><tr><th>Component (share of available time)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Δ (pp)</th><th className="r">Δ (hrs)</th></tr></thead>
                           <tbody>
                             <tr className="totrow"><td className="b">Use of availability (UA)</td><td className="r b">{avA.ua.toFixed(1)}%</td><td className="r b">{avB.ua.toFixed(1)}%</td>{(() => { const p = pp(avA.ua, avB.ua); return <><td className="r b" style={{ color: p.d >= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td /></>; })()}</tr>
-                            {uaRows.map(([label, sa, sb], i) => { const pa = availA > 0 ? sa / availA * 100 : 0, pb = availB > 0 ? sb / availB * 100 : 0; const p = pp(pa, pb); return <tr key={i}><td className="mut" style={{ paddingLeft: 18 }}>− {label}</td><td className="r">{pa.toFixed(1)}%</td><td className="r b">{pb.toFixed(1)}%</td><td className="r" style={{ color: p.d <= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td className="r mut" style={{ fontSize: 11 }}>{(sb - sa) >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(sb - sa)))}</td></tr>; })}
+                            {uaRows.map(([label, sa, sb], i) => { const pa = availA > 0 ? sa / availA * 100 : 0, pb = availB > 0 ? sb / availB * 100 : 0; const p = pp(pa, pb); return <tr key={i}><td className="mut" style={{ paddingLeft: 18 }}>− {label}</td><td className="r">{pa.toFixed(1)}%</td><td className="r b">{pb.toFixed(1)}%</td><td className="r" style={{ color: p.d <= 0 ? '#7fb069' : '#e0584a' }}>{p.txt}</td><td className="r mut" style={{ fontSize: 11 }}>{(sb - sa) >= 0 ? '+' : '−'}{num(Math.round(Math.abs(sb - sa)))}</td></tr>; })}
                           </tbody>
                         </table>
                       </div>
@@ -1891,12 +1891,12 @@ export default function App() {
                         <table className="tbl" style={{ minWidth: 560 }}>
                           <thead><tr><th>Truck cycle (min)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Δ</th></tr></thead>
                           <tbody>
-                            {cycRows.map(([label, ca, cb], i) => { const d = cb - ca; return <tr key={i}><td className="mut">{label}</td><td className="r">{fMin(ca)}</td><td className="r b">{fMin(cb)}</td><td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{fMin(Math.abs(d))}</td></tr>; })}
-                            <tr className="totrow"><td className="b">Total cycle time</td><td className="r b">{fMin(hA.cycleMin || 0)}</td><td className="r b">{fMin(hB.cycleMin || 0)}</td>{(() => { const d = (hB.cycleMin || 0) - (hA.cycleMin || 0); return <td className="r b" style={{ color: d < 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{fMin(Math.abs(d))}</td>; })()}</tr>
-                            <tr className="totrow"><td className="b">Truck productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.pTruck || 0))}</td><td className="r b">{num(Math.round(hB.pTruck || 0))}</td>{(() => { const d = (hB.pTruck || 0) - (hA.pTruck || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
-                            <tr><td className="mut">Haul distance (km)</td><td className="r">{(hA.dist || 0).toFixed(2)}</td><td className="r b">{(hB.dist || 0).toFixed(2)}</td>{(() => { const d = (hB.dist || 0) - (hA.dist || 0); return <td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{Math.abs(d).toFixed(2)}</td>; })()}</tr>
-                            <tr><td className="mut">Payload (BCM/load)</td><td className="r">{(hA.payload || 0).toFixed(1)}</td><td className="r b">{(hB.payload || 0).toFixed(1)}</td>{(() => { const d = (hB.payload || 0) - (hA.payload || 0); return <td className="r" style={{ color: Math.abs(d) < 0.05 ? '#968b78' : (d > 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '\u2212'}{Math.abs(d).toFixed(1)}</td>; })()}</tr>
-                            <tr className="totrow"><td className="b">Excavator productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.loaderProd || 0))}</td><td className="r b">{num(Math.round(hB.loaderProd || 0))}</td>{(() => { const d = (hB.loaderProd || 0) - (hA.loaderProd || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '\u2212'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
+                            {cycRows.map(([label, ca, cb], i) => { const d = cb - ca; return <tr key={i}><td className="mut">{label}</td><td className="r">{fMin(ca)}</td><td className="r b">{fMin(cb)}</td><td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{fMin(Math.abs(d))}</td></tr>; })}
+                            <tr className="totrow"><td className="b">Total cycle time</td><td className="r b">{fMin(hA.cycleMin || 0)}</td><td className="r b">{fMin(hB.cycleMin || 0)}</td>{(() => { const d = (hB.cycleMin || 0) - (hA.cycleMin || 0); return <td className="r b" style={{ color: d < 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{fMin(Math.abs(d))}</td>; })()}</tr>
+                            <tr className="totrow"><td className="b">Truck productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.pTruck || 0))}</td><td className="r b">{num(Math.round(hB.pTruck || 0))}</td>{(() => { const d = (hB.pTruck || 0) - (hA.pTruck || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
+                            <tr><td className="mut">Haul distance (km)</td><td className="r">{(hA.dist || 0).toFixed(2)}</td><td className="r b">{(hB.dist || 0).toFixed(2)}</td>{(() => { const d = (hB.dist || 0) - (hA.dist || 0); return <td className="r" style={{ color: Math.abs(d) < 0.005 ? '#968b78' : (d < 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(2)}</td>; })()}</tr>
+                            <tr><td className="mut">Payload (BCM/load)</td><td className="r">{(hA.payload || 0).toFixed(1)}</td><td className="r b">{(hB.payload || 0).toFixed(1)}</td>{(() => { const d = (hB.payload || 0) - (hA.payload || 0); return <td className="r" style={{ color: Math.abs(d) < 0.05 ? '#968b78' : (d > 0 ? '#7fb069' : '#e0584a') }}>{d >= 0 ? '+' : '−'}{Math.abs(d).toFixed(1)}</td>; })()}</tr>
+                            <tr className="totrow"><td className="b">Excavator productivity (BCM/hr)</td><td className="r b">{num(Math.round(hA.loaderProd || 0))}</td><td className="r b">{num(Math.round(hB.loaderProd || 0))}</td>{(() => { const d = (hB.loaderProd || 0) - (hA.loaderProd || 0); return <td className="r b" style={{ color: d >= 0 ? '#7fb069' : '#e0584a' }}>{d >= 0 ? '+' : '−'}{num(Math.round(Math.abs(d)))}</td>; })()}</tr>
                           </tbody>
                         </table>
                       </div>
@@ -1930,7 +1930,7 @@ export default function App() {
                     ['Cumulative FCF (end)', endCum(mA), endCum(mB), fM, 1],
                   ];
                   const yrsA = mA.years, yrsB = mB.years, n = Math.max(yrsA.length, yrsB.length);
-                  return <Panel title={'Cash-flow comparison (' + mA.baseYear + '\u2013' + (mA.baseYear + mA.nYears - 1) + ') — ' + B.name + ' vs ' + A.name}>
+                  return <Panel title={'Cash-flow comparison (' + mA.baseYear + '–' + (mA.baseYear + mA.nYears - 1) + ') — ' + B.name + ' vs ' + A.name}>
                     <div className="scrollx">
                       <table className="tbl" style={{ minWidth: 560 }}>
                         <thead><tr><th>Cash flow ({mA.nYears}-yr)</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Variance</th><th className="r">%</th></tr></thead>
@@ -1945,7 +1945,7 @@ export default function App() {
                         <tbody>
                           <tr><td className="mut">{A.name}</td>{Array.from({ length: n }, (_, i) => <td key={i} className="r mut">{yrsA[i] ? fM(yrsA[i].fcf) : '—'}</td>)}</tr>
                           <tr><td className="b">{B.name}</td>{Array.from({ length: n }, (_, i) => <td key={i} className="r b">{yrsB[i] ? fM(yrsB[i].fcf) : '—'}</td>)}</tr>
-                          <tr><td className="mut">Δ</td>{Array.from({ length: n }, (_, i) => { const d = (yrsB[i] ? yrsB[i].fcf : 0) - (yrsA[i] ? yrsA[i].fcf : 0); return <td key={i} className="r" style={{ color: d >= 0 ? '#7fb069' : '#e0584a', fontSize: 11 }}>{d >= 0 ? '+' : '\u2212'}{fM(Math.abs(d))}</td>; })}</tr>
+                          <tr><td className="mut">Δ</td>{Array.from({ length: n }, (_, i) => { const d = (yrsB[i] ? yrsB[i].fcf : 0) - (yrsA[i] ? yrsA[i].fcf : 0); return <td key={i} className="r" style={{ color: d >= 0 ? '#7fb069' : '#e0584a', fontSize: 11 }}>{d >= 0 ? '+' : '−'}{fM(Math.abs(d))}</td>; })}</tr>
                         </tbody>
                       </table>
                     </div>
@@ -1958,9 +1958,9 @@ export default function App() {
                       <table className="tbl" style={{ minWidth: 520 }}>
                         <thead><tr><th>Asset</th><th>Model</th><th className="r">{A.name}</th><th className="r">{B.name}</th><th className="r">Variance</th><th className="r">%</th></tr></thead>
                         <tbody>
-                          {eqRows.map((r, i) => { const dp = Math.abs(r.a) > 1e-9 ? r.d / Math.abs(r.a) * 100 : 0; const col = eqIsPct ? (r.d > 0 ? '#7fb069' : '#e0584a') : (r.d < 0 ? '#7fb069' : '#e0584a'); return <tr key={i}><td>{r.asset}</td><td className="mut">{r.model}</td><td className="r">{eqFmt(r.a)}</td><td className="r b">{eqFmt(r.b)}</td><td className="r" style={{ color: col }}>{r.d >= 0 ? '+' : '\u2212'}{eqFmt(Math.abs(r.d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(r.a) > 1e-9 ? (dp >= 0 ? '+' : '\u2212') + Math.abs(dp).toFixed(0) + '%' : '—'}</td></tr>; })}
+                          {eqRows.map((r, i) => { const dp = Math.abs(r.a) > 1e-9 ? r.d / Math.abs(r.a) * 100 : 0; const col = eqIsPct ? (r.d > 0 ? '#7fb069' : '#e0584a') : (r.d < 0 ? '#7fb069' : '#e0584a'); return <tr key={i}><td>{r.asset}</td><td className="mut">{r.model}</td><td className="r">{eqFmt(r.a)}</td><td className="r b">{eqFmt(r.b)}</td><td className="r" style={{ color: col }}>{r.d >= 0 ? '+' : '−'}{eqFmt(Math.abs(r.d))}</td><td className="r" style={{ color: col, fontSize: 11 }}>{Math.abs(r.a) > 1e-9 ? (dp >= 0 ? '+' : '−') + Math.abs(dp).toFixed(0) + '%' : '—'}</td></tr>; })}
                         </tbody>
-                        {!eqIsPct && <tfoot><tr className="totrow"><td className="b">Total ({eqRows.length})</td><td /><td className="r b">{eqFmt(eqTot.a)}</td><td className="r b">{eqFmt(eqTot.b)}</td><td className="r b" style={{ color: (eqTot.b - eqTot.a) < 0 ? '#7fb069' : '#e0584a' }}>{(eqTot.b - eqTot.a) >= 0 ? '+' : '\u2212'}{eqFmt(Math.abs(eqTot.b - eqTot.a))}</td><td /></tr></tfoot>}
+                        {!eqIsPct && <tfoot><tr className="totrow"><td className="b">Total ({eqRows.length})</td><td /><td className="r b">{eqFmt(eqTot.a)}</td><td className="r b">{eqFmt(eqTot.b)}</td><td className="r b" style={{ color: (eqTot.b - eqTot.a) < 0 ? '#7fb069' : '#e0584a' }}>{(eqTot.b - eqTot.a) >= 0 ? '+' : '−'}{eqFmt(Math.abs(eqTot.b - eqTot.a))}</td><td /></tr></tfoot>}
                       </table>
                     </div>
                     <div className="note">Units sorted by largest absolute change, matched by asset ID across the two scenarios. For cost/fuel/R&M/owning, green = lower in the comparison; for BCM/SMU/PA, green = higher. Use the class filter to focus on production gear. {eqVarMetric === 'pa' ? 'PA is in percentage points.' : 'The footer totals reconcile to the fleet bucket above.'}</div>
@@ -2041,7 +2041,7 @@ export default function App() {
               const avlA = A.res.availYr.ready + A.res.availYr.standby, avlB = B.res.availYr.ready + B.res.availYr.standby;
               const hA = a.haul || {}, hB = b.haul || {}, spA = hA.spot || {}, spB = hB.spot || {};
               const fuelShareB = b.cost > 0 ? b.fuel / b.cost * 100 : 0;
-              const sg = (v, f) => (v >= 0 ? '+' : '\u2212') + f(Math.abs(v));
+              const sg = (v, f) => (v >= 0 ? '+' : '−') + f(Math.abs(v));
               const fM2 = x => usdM(x), fP = x => x.toFixed(1) + '%', fU2 = x => '$' + x.toFixed(2), fU3 = x => '$' + x.toFixed(3), fMLx = x => (x / 1e6).toFixed(1) + ' ML', fBC = x => (x / 1e6).toFixed(2) + 'M BCM', fMinx = x => x.toFixed(2) + ' min', fNx = x => num(Math.round(x)), fKm = x => x.toFixed(2) + ' km';
               const smy = (m, k) => m.years.reduce((s, y) => s + (y[k] || 0), 0), endc = m => m.years.length ? m.years[m.years.length - 1].cumFCF : 0;
               // comprehensive variable ledger — every driver, cost bucket, UA component, cycle leg and cash-flow line (charted or not)
@@ -2075,7 +2075,7 @@ export default function App() {
               ];
               if (mA && mB) { ledger.push(['EBITDA (Σ ' + mA.nYears + 'yr)', smy(mA, 'ebitda'), smy(mB, 'ebitda'), fM2, 'money'], ['Replacement capex (Σ)', smy(mA, 'replCapex'), smy(mB, 'replCapex'), fM2, 'money'], ['Growth capex (Σ)', smy(mA, 'growthCapex'), smy(mB, 'growthCapex'), fM2, 'money'], ['Salvage proceeds (Σ)', smy(mA, 'salvage'), smy(mB, 'salvage'), fM2, 'money'], ['Cumulative FCF (end)', endc(mA), endc(mB), fM2, 'money']); }
               const material = [], flat = [];
-              for (const [label, va, vb, fmt, kind] of ledger) { const d = vb - va, dp = Math.abs(va) > 1e-9 ? d / Math.abs(va) * 100 : 0; const mat = kind === 'pct' ? Math.abs(d) >= 0.2 : (Math.abs(d) > 1e-6 && Math.abs(dp) >= 1); if (mat) material.push(`${label}: ${fmt(va)} → ${fmt(vb)} (${d >= 0 ? '+' : '\u2212'}${fmt(Math.abs(d))}${kind === 'pct' ? ' pp' : (Math.abs(va) > 1e-9 ? ', ' + (dp >= 0 ? '+' : '\u2212') + Math.abs(dp).toFixed(0) + '%' : '')})`); else flat.push(label); }
+              for (const [label, va, vb, fmt, kind] of ledger) { const d = vb - va, dp = Math.abs(va) > 1e-9 ? d / Math.abs(va) * 100 : 0; const mat = kind === 'pct' ? Math.abs(d) >= 0.2 : (Math.abs(d) > 1e-6 && Math.abs(dp) >= 1); if (mat) material.push(`${label}: ${fmt(va)} → ${fmt(vb)} (${d >= 0 ? '+' : '−'}${fmt(Math.abs(d))}${kind === 'pct' ? ' pp' : (Math.abs(va) > 1e-9 ? ', ' + (dp >= 0 ? '+' : '−') + Math.abs(dp).toFixed(0) + '%' : '')})`); else flat.push(label); }
               // executive summary — plain-English narrative (figures woven in, full ledger collapsible below)
               const buckets = [['fuel', b.fuel - a.fuel], ['R&M', (b.pm + b.repair) - (a.pm + a.repair)], ['owning', b.owning - a.owning], ['manpower', b.manpower - a.manpower], ['overhead', b.other - a.other]];
               const topB = buckets.slice().sort((x, y) => Math.abs(y[1]) - Math.abs(x[1]))[0];
@@ -2179,7 +2179,7 @@ export default function App() {
 
             {multiView === 'all' ? (<>
 
-            <Panel title={'P&L projection — ' + multi.baseYear + '\u2013' + (multi.baseYear + multi.nYears - 1)}>
+            <Panel title={'P&L projection — ' + multi.baseYear + '–' + (multi.baseYear + multi.nYears - 1)}>
               <div className="scrollx">
                 <table className="tbl" style={{ minWidth: 560 }}>
                   <thead><tr><th>USD</th>{yrs.map(y => <th key={y.year} className="r">{y.year}</th>)}</tr></thead>
@@ -2189,7 +2189,7 @@ export default function App() {
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>BCM (M)</td>{yrs.map(y => <td key={y.year} className="r mut">{(y.bcm / 1e6).toFixed(1)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Owned excavators / trucks</td>{yrs.map(y => <td key={y.year} className="r mut">{y.haul ? y.haul.nLoaders + ' / ' + y.haul.nTrucks : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Units added (growth)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.adds > 0 ? '#7fb069' : undefined }}>{y.adds > 0 ? '+' + y.adds : '—'}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Retired into surplus (no capex)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.retiredNoRepl > 0 ? '#7fb069' : undefined }}>{y.retiredNoRepl > 0 ? '\u2212' + y.retiredNoRepl : '—'}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>Retired into surplus (no capex)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.retiredNoRepl > 0 ? '#7fb069' : undefined }}>{y.retiredNoRepl > 0 ? '−' + y.retiredNoRepl : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Trucks needed / owned</td>{yrs.map(y => <td key={y.year} className="r mut">{y.haul ? Math.round(y.haul.trucksNeeded) + ' / ' + y.haul.nTrucks : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Surplus trucks (standby)</td>{yrs.map(y => <td key={y.year} className="r b" style={{ color: y.haul && y.haul.trucksExcess >= 1 ? '#e0584a' : undefined }}>{y.haul ? (y.haul.trucksExcess >= 1 ? '+' + Math.round(y.haul.trucksExcess) : (y.haul.truckLimited ? 'short' : '0')) : '—'}</td>)}</tr>
                   </tbody>
@@ -2203,9 +2203,9 @@ export default function App() {
                 <table className="tbl" style={{ minWidth: 480 }}>
                   <thead><tr><th>Year</th><th className="r">Units replaced</th><th className="r">Retired into surplus</th><th className="r">Replacement capex</th><th>Replaced assets</th></tr></thead>
                   <tbody>
-                    {yrs.map(y => { const rs = repByYear[y.year] || []; const rep = rs.filter(r => r.replaced !== false); const ret = rs.filter(r => r.replaced === false); return <tr key={y.year}><td>{y.year}</td><td className="r b">{rep.length || '—'}</td><td className="r b" style={{ color: ret.length ? '#7fb069' : undefined }}>{ret.length ? '\u2212' + ret.length : '—'}</td><td className="r b">{rep.length ? f0(y.replCapex) : '—'}</td><td className="mut" style={{ fontSize: 11 }}>{rep.length ? rep.map(r => r.oldAsset + '\u2192' + r.newAsset).slice(0, 6).join(', ') + (rep.length > 6 ? ' +' + (rep.length - 6) : '') : '—'}</td></tr>; })}
+                    {yrs.map(y => { const rs = repByYear[y.year] || []; const rep = rs.filter(r => r.replaced !== false); const ret = rs.filter(r => r.replaced === false); return <tr key={y.year}><td>{y.year}</td><td className="r b">{rep.length || '—'}</td><td className="r b" style={{ color: ret.length ? '#7fb069' : undefined }}>{ret.length ? '−' + ret.length : '—'}</td><td className="r b">{rep.length ? f0(y.replCapex) : '—'}</td><td className="mut" style={{ fontSize: 11 }}>{rep.length ? rep.map(r => r.oldAsset + '→' + r.newAsset).slice(0, 6).join(', ') + (rep.length > 6 ? ' +' + (rep.length - 6) : '') : '—'}</td></tr>; })}
                   </tbody>
-                  <tfoot><tr className="totrow"><td>Total</td><td className="r b">{multi.replacements.filter(r => r.replaced !== false).length}</td><td className="r b" style={{ color: '#7fb069' }}>{(() => { const n = multi.replacements.filter(r => r.replaced === false).length; return n ? '\u2212' + n : '—'; })()}</td><td className="r b">{f0(yrs.reduce((s, y) => s + y.replCapex, 0))}</td><td /></tr></tfoot>
+                  <tfoot><tr className="totrow"><td>Total</td><td className="r b">{multi.replacements.filter(r => r.replaced !== false).length}</td><td className="r b" style={{ color: '#7fb069' }}>{(() => { const n = multi.replacements.filter(r => r.replaced === false).length; return n ? '−' + n : '—'; })()}</td><td className="r b">{f0(yrs.reduce((s, y) => s + y.replCapex, 0))}</td><td /></tr></tfoot>
                 </table>
               </div>
               <div className="note">When a unit's meter reaches its target lifetime SMU it is retired that month (stops incurring all cost) and scrapped/sold for its salvage value. A like-for-like replacement (same ID + an &ldquo;R&rdquo; suffix, e.g. HT001 → HT001R) is bought <b>only if the fleet would otherwise fall below what production and haulage need</b>; while surplus capacity exists, the worn unit is instead <b>retired into the surplus and no capex is spent</b> (shown in the green column). This is why owned units draw down over time when there is slack, and replacement spend is far lower than a naïve 1-for-1 renewal. Capex is at current real cost (no escalation); the new unit depreciates fresh and resets its R&M clock. Support gear has no surplus pool, so it is always replaced. Switch to a monthly view to see the exact month each replacement lands.</div>
@@ -2235,7 +2235,7 @@ export default function App() {
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Receivables (AR, {multi.arDays}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ar)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Payables (AP, {multi.apDays}d)</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.ap)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Net working capital</td>{yrs.map(y => <td key={y.year} className="r mut">{f0(y.nwc)}</td>)}</tr>
-                    <tr><td className="mut" style={{ paddingLeft: 18 }}>(\u0394 working capital)</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.dNWC > 0 ? '#e0584a' : '#7fb069' }}>{y.dNWC >= 0 ? '(' + f0(y.dNWC).replace('$', '$') + ')' : f0(-y.dNWC)}</td>)}</tr>
+                    <tr><td className="mut" style={{ paddingLeft: 18 }}>(Δ working capital)</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.dNWC > 0 ? '#e0584a' : '#7fb069' }}>{y.dNWC >= 0 ? '(' + f0(y.dNWC).replace('$', '$') + ')' : f0(-y.dNWC)}</td>)}</tr>
                     <tr className="totrow"><td>Operating cash flow</td>{yrs.map(y => <td key={y.year} className="r b">{f0(y.cfo)}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Growth capex</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.growthCapex > 0 ? '#e0584a' : undefined }}>{y.growthCapex > 0 ? '(' + f0(y.growthCapex) + ')' : '—'}</td>)}</tr>
                     <tr><td className="mut" style={{ paddingLeft: 18 }}>Replacement capex</td>{yrs.map(y => <td key={y.year} className="r mut" style={{ color: y.replCapex > 0 ? '#e0584a' : undefined }}>{y.replCapex > 0 ? '(' + f0(y.replCapex) + ')' : '—'}</td>)}</tr>
@@ -2285,7 +2285,7 @@ export default function App() {
                       </tbody>
                     </table>
                   </div>
-                  <div className="note">{y.capex > 0 ? ('Replacement lands in the month each unit reaches its target lifetime SMU \u2014 ' + ms.filter(x => x.capex > 0).map(x => MONTHS[x.m]).join(', ') + ' in ' + y.year + '. The old unit retires that month (stops all cost) and the suffixed replacement (e.g. HT001 \u2192 HT001R) enters service the same month, depreciating fresh and resetting its R&M clock.') : ('No units reach target lifetime SMU in ' + y.year + ' \u2014 no replacement capex this year.')}</div>
+                  <div className="note">{y.capex > 0 ? ('Replacement lands in the month each unit reaches its target lifetime SMU — ' + ms.filter(x => x.capex > 0).map(x => MONTHS[x.m]).join(', ') + ' in ' + y.year + '. The old unit retires that month (stops all cost) and the suffixed replacement (e.g. HT001 → HT001R) enters service the same month, depreciating fresh and resetting its R&M clock.') : ('No units reach target lifetime SMU in ' + y.year + ' — no replacement capex this year.')}</div>
                 </Panel>
                 <Panel title={'Cash flow — ' + y.year + ' (monthly)'}>
                   <div className="scrollx">
@@ -2535,7 +2535,7 @@ export default function App() {
               <table className="tbl">
                 <thead><tr><Th id="asset" sort={oscSort} onSort={oscSortOn}>Asset</Th><Th id="model" sort={oscSort} onSort={oscSortOn}>Model</Th><Th id="type" sort={oscSort} onSort={oscSortOn}>Type</Th><Th id="open" sort={oscSort} onSort={oscSortOn} cls="r">Open SMU</Th><Th id="end" sort={oscSort} onSort={oscSortOn} cls="r">Year-end SMU</Th><Th id="life" sort={oscSort} onSort={oscSortOn} cls="r">SMU life used</Th><Th id="ow" sort={oscSort} onSort={oscSortOn} cls="r">Annual owning $</Th><Th id="perMo" sort={oscSort} onSort={oscSortOn} cls="r">Avg $/mo</Th></tr></thead>
                 <tbody>
-                  {pageSlice(owningOrder, oscPage, oscPgSize).map(r => <tr key={r.u.id}><td>{r.u.assetNo}</td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.open)}</td><td className="r">{num(r.endSmu)}</td><td className={'r' + (r.lifePct > 90 ? ' over' : '')}>{r.lifePct != null ? r.lifePct.toFixed(0) + '%' : '\u2014'}</td><td className="r b">{usdK(r.ow)}</td><td className="r">{r.perMo != null ? usdK(r.perMo) : '\u2014'}</td></tr>)}
+                  {pageSlice(owningOrder, oscPage, oscPgSize).map(r => <tr key={r.u.id}><td>{r.u.assetNo}</td><td className="mut">{r.model}</td><td className="mut">{r.type}</td><td className="r">{num(r.open)}</td><td className="r">{num(r.endSmu)}</td><td className={'r' + (r.lifePct > 90 ? ' over' : '')}>{r.lifePct != null ? r.lifePct.toFixed(0) + '%' : '—'}</td><td className="r b">{usdK(r.ow)}</td><td className="r">{r.perMo != null ? usdK(r.perMo) : '—'}</td></tr>)}
                 </tbody>
               </table>
             </div>
@@ -2818,21 +2818,21 @@ export default function App() {
             setActiveId(sid); setCompareBase('s1'); setCompareWith(sid); setTab('compare');
           };
           const fetchNews = async () => {
-            setSimBusy(true); setSimMsg('Fetching live headlines from your sources\u2026');
+            setSimBusy(true); setSimMsg('Fetching live headlines from your sources…');
             try {
               const resp = await fetch('/api/news', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sources: enabledSources }) });
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
               const dj = await resp.json();
               const items = (dj.items || []).map((it, i) => ({ id: 'h' + Date.now() + i, source: it.source || 'Web', headline: it.headline || '(untitled)', date: (it.date || '').slice(0, 10), link: it.link || '', note: '', include: true, impacts: [] }));
-              if (!items.length) throw new Error('no headlines returned \u2014 check your source queries');
-              setSimNews(items); setSimOverride({}); setSimMsg('Fetched ' + items.length + ' headlines. Click \u201cAI map impacts\u201d to translate them, or map manually below.');
+              if (!items.length) throw new Error('no headlines returned — check your source queries');
+              setSimNews(items); setSimOverride({}); setSimMsg('Fetched ' + items.length + ' headlines. Click “AI map impacts” to translate them, or map manually below.');
             } catch (e) { setSimMsg('News fetch failed (' + e.message + '). Make sure the dev server is running (npm run dev).'); }
             finally { setSimBusy(false); }
           };
           const mapImpacts = async () => {
             const items = simNews.filter(n => n.include).map(n => ({ headline: n.headline, source: n.source, date: n.date }));
-            if (!items.length) { setSimMsg('No included items to map \u2014 fetch or add some first.'); return; }
-            setSimBusy(true); setSimMsg('Asking OpenAI to translate headlines into impacts\u2026');
+            if (!items.length) { setSimMsg('No included items to map — fetch or add some first.'); return; }
+            setSimBusy(true); setSimMsg('Asking OpenAI to translate headlines into impacts…');
             try {
               const resp = await fetch('/api/extract', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'map', items }) });
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -2845,7 +2845,7 @@ export default function App() {
             finally { setSimBusy(false); }
           };
           const webSearchExtract = async () => {
-            setSimBusy(true); setSimMsg('OpenAI is searching the web and mapping impacts\u2026');
+            setSimBusy(true); setSimMsg('OpenAI is searching the web and mapping impacts…');
             try {
               const resp = await fetch('/api/extract', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'search', prompt: simPrompt, sources: enabledSources }) });
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -2858,36 +2858,36 @@ export default function App() {
           };
           return (<>
             <div className="warn" style={{ background: '#23201a', borderColor: '#3a332a', color: '#cdc4b2' }}>
-              <b style={{ color: '#f5b21a' }}>News \u2192 Impact \u2192 Scenario.</b> Pull live market &amp; operational news through the server, translate each item into quantitative levers (manually or with OpenAI), tune the net effect, then push it into the model as a scenario. Everything downstream (Compare, Multi-year, cash flow, options) updates automatically.
+              <b style={{ color: '#f5b21a' }}>News → Impact → Scenario.</b> Pull live market &amp; operational news through the server, translate each item into quantitative levers (manually or with OpenAI), tune the net effect, then push it into the model as a scenario. Everything downstream (Compare, Multi-year, cash flow, options) updates automatically.
             </div>
 
             <Panel title="1 - Trusted news sources" action={<button className="sbtn" onClick={() => setSimSources(p => [...p, { id: 'src' + Date.now(), name: 'New source', query: '', feed: '', enabled: true }])}>+ Add source</button>}>
-              <table className="tbl"><thead><tr><th style={{ width: 34 }}>On</th><th>Name</th><th>Topic query (\u2192 Google News)</th><th>Direct RSS (optional)</th><th style={{ width: 36 }}></th></tr></thead>
+              <table className="tbl"><thead><tr><th style={{ width: 34 }}>On</th><th>Name</th><th>Topic query (→ Google News)</th><th>Direct RSS (optional)</th><th style={{ width: 36 }}></th></tr></thead>
                 <tbody>{simSources.map(s => (<tr key={s.id}>
                   <td><input type="checkbox" checked={s.enabled} onChange={e => patchSrc(s.id, x => ({ ...x, enabled: e.target.checked }))} /></td>
                   <td><Txt value={s.name} onChange={v => patchSrc(s.id, x => ({ ...x, name: v }))} w={180} /></td>
                   <td><Txt value={s.query} onChange={v => patchSrc(s.id, x => ({ ...x, query: v }))} w={300} /></td>
                   <td><Txt value={s.feed} onChange={v => patchSrc(s.id, x => ({ ...x, feed: v }))} w={260} /></td>
-                  <td><button className="del" onClick={() => setSimSources(p => p.filter(x => x.id !== s.id))}>{'\u00d7'}</button></td>
+                  <td><button className="del" onClick={() => setSimSources(p => p.filter(x => x.id !== s.id))}>{'×'}</button></td>
                 </tr>))}</tbody></table>
-              <div className="note">Each source is fetched <b>server-side</b> (no browser CORS). A <b>topic query</b> is turned into a Google News RSS feed; a <b>direct RSS</b> URL is fetched as-is. Add/remove freely \u2014 these also steer the AI web-search extractor.</div>
+              <div className="note">Each source is fetched <b>server-side</b> (no browser CORS). A <b>topic query</b> is turned into a Google News RSS feed; a <b>direct RSS</b> URL is fetched as-is. Add/remove freely — these also steer the AI web-search extractor.</div>
             </Panel>
 
             <Panel title="2 - Get the latest news & translate to impacts">
               <div className="io" style={{ alignItems: 'center' }}>
-                <button className="iobtn amber" disabled={simBusy} onClick={fetchNews}>{simBusy ? 'Working\u2026' : '\u2193 Fetch live headlines'}</button>
-                <button className="iobtn" disabled={simBusy} onClick={mapImpacts}>{'\u2699 AI map impacts'}</button>
-                <button className="iobtn" disabled={simBusy} onClick={webSearchExtract}>{'\u26a1 AI web-search extract'}</button>
-                <button className="iobtn" onClick={() => { setSimNews(defaultSimNews()); setSimOverride({}); setSimMsg('Loaded the illustrative demo set \u2014 edit headlines and impacts as needed.'); }}>{'\u21bb Demo set'}</button>
+                <button className="iobtn amber" disabled={simBusy} onClick={fetchNews}>{simBusy ? 'Working…' : '↓ Fetch live headlines'}</button>
+                <button className="iobtn" disabled={simBusy} onClick={mapImpacts}>{'⚙ AI map impacts'}</button>
+                <button className="iobtn" disabled={simBusy} onClick={webSearchExtract}>{'⚡ AI web-search extract'}</button>
+                <button className="iobtn" onClick={() => { setSimNews(defaultSimNews()); setSimOverride({}); setSimMsg('Loaded the illustrative demo set — edit headlines and impacts as needed.'); }}>{'↻ Demo set'}</button>
                 <button className="iobtn" onClick={addNews}>+ Add manually</button>
               </div>
               <div style={{ marginTop: 8 }}><Txt value={simPrompt} onChange={setSimPrompt} w="100%" /></div>
               {simMsg && <div className="note" style={{ borderLeftColor: '#5a4a28', color: '#cdc4b2' }}>{simMsg}</div>}
-              <div className="note"><b>Fetch live headlines</b> pulls real RSS items from your sources. <b>AI map impacts</b> asks OpenAI to translate the included headlines into the model\u2019s levers. <b>AI web-search extract</b> lets OpenAI search the web itself (using the topic queries) and return mapped items in one step. The prompt box focuses the search.</div>
+              <div className="note"><b>Fetch live headlines</b> pulls real RSS items from your sources. <b>AI map impacts</b> asks OpenAI to translate the included headlines into the model’s levers. <b>AI web-search extract</b> lets OpenAI search the web itself (using the topic queries) and return mapped items in one step. The prompt box focuses the search.</div>
             </Panel>
 
             <Panel title={'3 - News items & mapped impacts (' + simNews.filter(n => n.include).length + ' active of ' + simNews.length + ')'}>
-              {simNews.length === 0 && <div className="note">No items yet \u2014 fetch headlines, load the demo set, or add one manually.</div>}
+              {simNews.length === 0 && <div className="note">No items yet — fetch headlines, load the demo set, or add one manually.</div>}
               {simNews.map(n => (<div key={n.id} style={{ border: '1px solid #332c22', borderRadius: 6, padding: '10px 12px', marginBottom: 10, opacity: n.include ? 1 : 0.5 }}>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 }}>
                   <input type="checkbox" checked={n.include} onChange={e => patchNews(n.id, x => ({ ...x, include: e.target.checked }))} title="Include in net impact" />
@@ -2895,7 +2895,7 @@ export default function App() {
                   <Txt value={n.source} onChange={v => patchNews(n.id, x => ({ ...x, source: v }))} w={150} />
                   <Txt value={n.date} onChange={v => patchNews(n.id, x => ({ ...x, date: v }))} w={100} />
                   {n.link && <a href={n.link} target="_blank" rel="noreferrer" className="linkid" style={{ fontSize: 11 }}>open</a>}
-                  <button className="del" style={{ marginLeft: 'auto' }} onClick={() => setSimNews(p => p.filter(x => x.id !== n.id))}>{'\u00d7'}</button>
+                  <button className="del" style={{ marginLeft: 'auto' }} onClick={() => setSimNews(p => p.filter(x => x.id !== n.id))}>{'×'}</button>
                 </div>
                 {n.note && <div className="mut" style={{ fontSize: 11.5, marginBottom: 6, fontStyle: 'italic' }}>{n.note}</div>}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2903,7 +2903,7 @@ export default function App() {
                     <Sel value={im.driver} onChange={v => patchNews(n.id, x => ({ ...x, impacts: x.impacts.map((y, j) => j === idx ? { ...y, driver: v } : y) }))} options={SIM_DRIVERS.map(D2 => ({ v: D2.id, l: D2.label }))} />
                     <Num value={im.value} onChange={v => patchNews(n.id, x => ({ ...x, impacts: x.impacts.map((y, j) => j === idx ? { ...y, value: v || 0 } : y) }))} w={78} />
                     <span className="mut" style={{ fontSize: 11 }}>{D.unit === 'days' ? 'days' : '%'} {' - '} {D.hint}</span>
-                    <button className="del" style={{ marginLeft: 'auto' }} onClick={() => patchNews(n.id, x => ({ ...x, impacts: x.impacts.filter((_, j) => j !== idx) }))}>{'\u00d7'}</button>
+                    <button className="del" style={{ marginLeft: 'auto' }} onClick={() => patchNews(n.id, x => ({ ...x, impacts: x.impacts.filter((_, j) => j !== idx) }))}>{'×'}</button>
                   </div>); })}
                   <button className="add" style={{ alignSelf: 'flex-start' }} onClick={() => patchNews(n.id, x => ({ ...x, impacts: [...x.impacts, { driver: 'fuelPrice', value: 0 }] }))}>+ impact</button>
                 </div>
@@ -2916,21 +2916,21 @@ export default function App() {
                   <tr key={D.id} className={on ? 'activerow' : ''}>
                     <td>{D.label}</td>
                     <td className="mut">{D.group}</td>
-                    <td className="r mut">{c != null ? fmtVal(D, c) : '\u2014'}</td>
+                    <td className="r mut">{c != null ? fmtVal(D, c) : '—'}</td>
                     <td className="r"><Num value={ov} onChange={v => setSimOverride(p => ({ ...p, [D.id]: v }))} w={78} /></td>
                     <td className={on ? 'b' : 'mut'}>{on ? fmtVal(D, eff) : 'no change'}</td>
                   </tr>); })}</tbody></table>
-              <div className="note">{'\u201cFrom news\u201d compounds every '}<b>included</b>{' item (percentages multiply, day-deltas add). Type a number in '}<b>Override</b>{' to pin a driver to your own figure; clear it to fall back to the news-implied value.'}</div>
+              <div className="note">{'“From news” compounds every '}<b>included</b>{' item (percentages multiply, day-deltas add). Type a number in '}<b>Override</b>{' to pin a driver to your own figure; clear it to fall back to the news-implied value.'}</div>
             </Panel>
 
-            <Panel title="5 - Preview & build scenario" action={<button className="sbtn" onClick={buildSim}>{'\u279c Build scenario & compare'}</button>}>
+            <Panel title="5 - Preview & build scenario" action={<button className="sbtn" onClick={buildSim}>{'➜ Build scenario & compare'}</button>}>
               {preview ? (<div className="stats">
                 <Stat label="Revenue" big value={usdM(preview.r.revenue)} sub={simFmtDelta(preview.r.revenue, preview.b.revenue)} />
                 <Stat label="All-in cost" value={usdM(preview.r.cost)} sub={simFmtDelta(preview.r.cost, preview.b.cost)} />
                 <Stat label="Gross profit" value={usdM(preview.r.margin)} sub={simFmtDelta(preview.r.margin, preview.b.margin)} />
-                <Stat label="Cost / BCM" value={preview.r.bcm > 0 ? usd2(preview.r.cost / preview.r.bcm) : '\u2014'} sub={preview.b.bcm > 0 ? 'base ' + usd2(preview.b.cost / preview.b.bcm) : ''} />
+                <Stat label="Cost / BCM" value={preview.r.bcm > 0 ? usd2(preview.r.cost / preview.r.bcm) : '—'} sub={preview.b.bcm > 0 ? 'base ' + usd2(preview.b.cost / preview.b.bcm) : ''} />
               </div>) : <div className="note">Preview unavailable for the current inputs.</div>}
-              <div className="note">Preview compares the news scenario against the <b>Base case</b>. <b>Build scenario</b> saves it, makes it active, and jumps to Compare with Base vs the new scenario pre-selected \u2014 the full variance bridge, management options and multi-year cash flow already in the tool apply unchanged.</div>
+              <div className="note">Preview compares the news scenario against the <b>Base case</b>. <b>Build scenario</b> saves it, makes it active, and jumps to Compare with Base vs the new scenario pre-selected — the full variance bridge, management options and multi-year cash flow already in the tool apply unchanged.</div>
             </Panel>
           </>);
         })()}

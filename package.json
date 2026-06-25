@@ -1,0 +1,13 @@
+{
+  "name": "tmt-fleetcostmodel-workspace",
+  "private": true,
+  "workspaces": [
+    "fleet-cost-model"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w fleet-cost-model",
+    "build": "npm run build -w fleet-cost-model",
+    "start": "npm run start -w fleet-cost-model",
+    "lint": "npm run lint -w fleet-cost-model"
+  }
+}
